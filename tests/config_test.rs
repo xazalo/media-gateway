@@ -1,4 +1,3 @@
-use media_gateway::auth::AuthUser;
 use media_gateway::config::{Config, S3Config, TrafficLimits, VideoConfig};
 
 fn test_config() -> Config {
@@ -44,7 +43,6 @@ fn test_config_from_env() {
 
 #[test]
 fn test_s3_key_generation() {
-    let config = test_config();
     let key = format!("uploads/{}/test.jpg", jiff::Timestamp::now().as_second());
     assert!(key.starts_with("uploads/"));
     assert!(key.ends_with("test.jpg"));

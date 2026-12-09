@@ -82,27 +82,6 @@ pub async fn auth_required(
     Ok(next.run(req).await)
 }
 
-pub async fn optional_auth(
-    State(state): State<AppState>,
-    mut req: axum::extract::Request,
-    next: Next,
-) -> Response {
-    if let Some(auth_header) = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(token) = auth_header.strip_prefix("Bearer ") {
-            if let Ok(claims) = AuthUser::verify_token(token, &state.config.jwt_secret) {
-                req.extensions_mut().insert(AuthUser { id: claims.sub });
-                return next.run(req).await;
-            }
-        }
-    }
-
-    next.run(req).await
-}
-
 impl<S> FromRequestParts<S> for AuthUser
 where
     S: Send + Sync,
@@ -128,27 +107,18 @@ where
     }
 }
 
-pub struct MaybeAuthUser(pub Option<AuthUser>);
-
-impl<S> FromRequestParts<S> for MaybeAuthUser
-where
-    S: Send + Sync,
-{
-    type Rejection = std::convert::Infallible;
-
-    fn from_request_parts<'life0, 'life1, 'async_trait>(
-        parts: &'life0 mut http::request::Parts,
-        _state: &'life1 S,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Rejection>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            Ok(MaybeAuthUser(parts.extensions.get::<AuthUser>().cloned()))
-        })
+/// Compares two ASCII strings without early-exit on the first differing byte.
+/// The length itself is not secret, so comparing lengths first is fine.
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
     }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Internal API key authentication for backend-to-media-gateway communication.
@@ -164,9 +134,23 @@ pub async fn internal_api_key_auth(
         .and_then(|v| v.to_str().ok())
         .ok_or(AuthError::MissingToken)?;
 
-    if api_key != state.config.media_gateway_api_key {
+    if !constant_time_eq(api_key, &state.config.media_gateway_api_key) {
         return Err(AuthError::InvalidToken);
     }
 
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn api_key_comparison_is_exact() {
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(!constant_time_eq("secret", "secreT"));
+        assert!(!constant_time_eq("secret", "secret-longer"));
+        assert!(!constant_time_eq("", "secret"));
+        assert!(constant_time_eq("", ""));
+    }
 }

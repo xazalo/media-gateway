@@ -22,6 +22,7 @@ impl S3Client {
         access_key: &str,
         secret_key: &str,
         bucket: &str,
+        cdn_url: &str,
     ) -> Result<Self> {
         let creds = Credentials::new(access_key, secret_key, None, None, "hetzner");
         let config = S3ConfigBuilder::new()
@@ -40,8 +41,9 @@ impl S3Client {
             client,
             bucket: bucket.to_string(),
             endpoint: endpoint.to_string(),
-            bunny_cdn_url: std::env::var("BUNNY_CDN_URL")
-                .unwrap_or_else(|_| "https://clubify-media.b-cdn.net".to_string()),
+            // Use the validated Config value, never a hardcoded fallback: a
+            // fake pull zone makes uploads succeed while images render broken.
+            bunny_cdn_url: cdn_url.trim_end_matches('/').to_string(),
         })
     }
 
@@ -126,6 +128,11 @@ impl S3Client {
 
     // Check if object exists
     pub async fn exists(&self, key: &str) -> Result<bool> {
+        Ok(self.head_object(key).await?.is_some())
+    }
+
+    /// Object metadata without downloading the body (HEAD).
+    pub async fn head_object(&self, key: &str) -> Result<Option<(u64, String)>> {
         match self
             .client
             .head_object()
@@ -134,8 +141,20 @@ impl S3Client {
             .send()
             .await
         {
-            Ok(_) => Ok(true),
-            Err(_) => Ok(false),
+            Ok(out) => {
+                let size = out.content_length().unwrap_or(0).max(0) as u64;
+                let content_type = out
+                    .content_type()
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                Ok(Some((size, content_type)))
+            }
+            Err(e) => {
+                // The SDK has no typed NotFound variant for head_object; treat
+                // any HEAD failure as "not present" (same behaviour as `exists`).
+                tracing::debug!(key = %key, error = %e, "HEAD object failed");
+                Ok(None)
+            }
         }
     }
 
@@ -144,9 +163,9 @@ impl S3Client {
         format!("{}/{}", self.bunny_cdn_url, key)
     }
 
-    // Note: Presigned URLs are not implemented yet
-    // For private files, use the download endpoint with authentication
-    // or implement Bunny.net hotlink protection
+    // Note: CDN URL signing is not implemented yet (T6, backend side).
+    // Private files are served through the authenticated backend proxy
+    // (/internal/media/*key); this URL is only metadata for internal callers.
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

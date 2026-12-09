@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
         &config.s3.access_key,
         &config.s3.secret_key,
         &config.s3.bucket,
+        &config.bunny_cdn_url,
     )?;
     tracing::info!("Initialized S3 client");
 
@@ -64,14 +65,16 @@ async fn main() -> Result<()> {
             auth::auth_required,
         ));
 
+    // axum 0.7: el catch-all es '*key' (en 0.8 sería '{*key}'). El key
+    // generado lleva barras (uploads/{ts}/{uuid}-{file}); con ':key' o el
+    // literal '{key}' de antes, esta ruta jamás casaba nada => 404.
+    // [SEGURIDAD] Nunca exponer sin la API key interna: antes usaba
+    // `optional_auth` y cualquiera que conociera la key descargaba el objeto.
     let download_router = Router::new()
-        // axum 0.7: el catch-all es '*key' (en 0.8 sería '{*key}'). El key
-        // generado lleva barras (uploads/{ts}/{uuid}-{file}); con ':key' o el
-        // literal '{key}' de antes, esta ruta jamás casaba nada => 404.
         .route("/media/*key", get(routes::download::handle_download))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            auth::optional_auth,
+            auth::internal_api_key_auth,
         ));
 
     let internal_router = Router::new()
@@ -88,18 +91,20 @@ async fn main() -> Result<()> {
             auth::internal_api_key_auth,
         ));
 
-    let app = Router::new()
-        .route("/health", get(health_check))
-        .merge(upload_router)
-        .merge(download_router)
-        .merge(internal_router)
+    // El sufijo '/info' es inalcanzable con keys de varias barras, así que
+    // pasa a prefijo propio. También bajo API key: antes no tenía ninguna.
+    let info_router = Router::new()
         .route(
-            // Idem axum 0.7. El wildcard debe cerrar el path, así que el
-            // sufijo '/info' (inalcanzable con keys de varias barras) pasa a
-            // prefijo propio.
             "/media-info/*key",
             get(routes::download::handle_media_info),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::internal_api_key_auth,
+        ));
+
+    // Reset de contadores = operación destructiva: solo desde el backend.
+    let admin_router = Router::new()
         .route(
             "/admin/traffic/stats",
             get(routes::admin::handle_traffic_stats),
@@ -108,6 +113,18 @@ async fn main() -> Result<()> {
             "/admin/traffic/reset",
             post(routes::admin::handle_reset_counters),
         )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::internal_api_key_auth,
+        ));
+
+    let app = Router::new()
+        .route("/health", get(health_check))
+        .merge(upload_router)
+        .merge(download_router)
+        .merge(internal_router)
+        .merge(info_router)
+        .merge(admin_router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             mw::rate_limit,

@@ -36,6 +36,35 @@ pub async fn handle_upload_owner(
     owner_response(owner).map(Json)
 }
 
+/// Internal endpoint for backend to fetch media from Object Storage.
+/// Protected by API key (not JWT), so only the backend can access it.
+pub async fn handle_internal_download(
+    Path(key): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Response, StatusCode> {
+    let (data, content_type) = state.s3.get_object(&key).await.map_err(|e| {
+        tracing::error!(key = %key, error = %e, "Failed to get object from S3");
+        StatusCode::NOT_FOUND
+    })?;
+
+    let size = data.len() as u64;
+
+    // Service-to-service channel: the backend proxy sets Cache-Control based on
+    // the real visibility, so no intermediary should cache this body.
+    let response = Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, size)
+        .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(data))
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to build response");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,32 +80,4 @@ mod tests {
         let body = serde_json::to_value(owner_response(Some(id)).unwrap()).unwrap();
         assert_eq!(body["user_id"], id.to_string());
     }
-}
-
-/// Internal endpoint for backend to fetch media from Object Storage.
-/// Protected by API key (not JWT), so only the backend can access it.
-pub async fn handle_internal_download(
-    Path(key): Path<String>,
-    State(state): State<AppState>,
-) -> Result<Response, StatusCode> {
-    let (data, content_type) = state.s3.get_object(&key).await.map_err(|e| {
-        tracing::error!(key = %key, error = %e, "Failed to get object from S3");
-        StatusCode::NOT_FOUND
-    })?;
-
-    let size = data.len() as u64;
-
-    // Private storage: no caching, short TTL
-    let response = Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, size)
-        .header(header::CACHE_CONTROL, "private, max-age=3600")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(data))
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to build response");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    Ok(response)
 }

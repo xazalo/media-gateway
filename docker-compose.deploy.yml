@@ -60,6 +60,13 @@ services:
       # --- Bunny CDN (URL pública que se devuelve en cada upload) ---
       BUNNY_CDN_URL: ${BUNNY_CDN_URL:?Pon BUNNY_CDN_URL (https://tudominio.b-cdn.net) en .env}
 
+      # --- Origen protegido / purga (T4; vacío = fail-closed) ---
+      # Secreto que Bunny manda en X-CDN-Origin-Key en cada pull del origen.
+      # Sin él, GET /cdn/*key responde 503: el origen nunca queda público.
+      BUNNY_ORIGIN_KEY: ${BUNNY_ORIGIN_KEY:-}
+      # API key de gestión para POST /internal/purge (T7). Sin ella, 503.
+      BUNNY_API_KEY: ${BUNNY_API_KEY:-}
+
       # --- Límites de tráfico (100 GB/día · 2 TB/mes · 10 GB/día usuario) ---
       TRAFFIC_MAX_DAILY_BYTES: ${TRAFFIC_MAX_DAILY_BYTES:-107374182400}
       TRAFFIC_MAX_MONTHLY_BYTES: ${TRAFFIC_MAX_MONTHLY_BYTES:-2199023255552}

@@ -203,6 +203,16 @@ impl Database {
         Ok(stats)
     }
 
+    /// Removes the key↔user binding when the object is deleted, so a stale
+    /// key can never be bound again to a different user.
+    pub async fn delete_upload(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM media_uploads WHERE storage_key = $1")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // Reset counters (for testing)
     pub async fn reset_all_counters(&self) -> Result<()> {
         sqlx::query("DELETE FROM traffic_daily").execute(&self.pool).await?;

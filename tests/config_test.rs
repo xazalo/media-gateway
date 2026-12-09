@@ -16,6 +16,8 @@ fn test_config() -> Config {
             secret_key: "test-secret".to_string(),
         },
         bunny_cdn_url: "https://test.b-cdn.net".to_string(),
+        bunny_origin_key: Some("test-origin-key".to_string()),
+        bunny_api_key: Some("test-api-key".to_string()),
         traffic: TrafficLimits {
             max_daily_bytes: 1_073_741_824,
             max_monthly_bytes: 10_737_418_240,

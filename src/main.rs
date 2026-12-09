@@ -1,7 +1,7 @@
 use anyhow::Result;
 use axum::{
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use dotenvy::dotenv;
@@ -86,9 +86,23 @@ async fn main() -> Result<()> {
             "/internal/uploads/*key",
             get(routes::internal::handle_upload_owner),
         )
+        .route(
+            "/internal/media/*key",
+            delete(routes::cdn::handle_internal_delete),
+        )
+        .route("/internal/purge", post(routes::cdn::handle_internal_purge))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::internal_api_key_auth,
+        ));
+
+    // HTTPS origin for the Bunny Pull Zone: ONLY Internet-facing route of this
+    // service. Requires the shared X-CDN-Origin-Key and serves read-only.
+    let cdn_router = Router::new()
+        .route("/cdn/*key", get(routes::cdn::handle_cdn_download))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::cdn_origin_key_auth,
         ));
 
     // El sufijo '/info' es inalcanzable con keys de varias barras, así que
@@ -123,6 +137,7 @@ async fn main() -> Result<()> {
         .merge(upload_router)
         .merge(download_router)
         .merge(internal_router)
+        .merge(cdn_router)
         .merge(info_router)
         .merge(admin_router)
         .layer(middleware::from_fn_with_state(

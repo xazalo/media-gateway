@@ -10,6 +10,12 @@ pub struct Config {
     pub media_gateway_api_key: String,
     pub s3: S3Config,
     pub bunny_cdn_url: String,
+    /// Shared secret Bunny sends in `X-CDN-Origin-Key` on every origin pull.
+    /// `None` ⇒ the `/cdn/*` origin is disabled (fail-closed), see T8/T11.
+    pub bunny_origin_key: Option<String>,
+    /// Management API key for cache purges (`POST /internal/purge`).
+    /// `None` ⇒ purge calls return 503 instead of silently doing nothing.
+    pub bunny_api_key: Option<String>,
     pub traffic: TrafficLimits,
     pub video: VideoConfig,
 }
@@ -90,6 +96,16 @@ impl Config {
                 String::new()
             }
         };
+
+        // Optional at boot on purpose: T8/T11 fill them in Dokploy/OpenBao.
+        // Without the origin key the CDN route refuses to serve anything, and
+        // without the API key a purge fails loudly instead of being a no-op.
+        let bunny_origin_key = std::env::var("BUNNY_ORIGIN_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let bunny_api_key = std::env::var("BUNNY_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
 
         let max_daily_bytes = match std::env::var("TRAFFIC_MAX_DAILY_BYTES") {
             Ok(v) if !v.trim().is_empty() => v.parse().context("Invalid TRAFFIC_MAX_DAILY_BYTES")?,
@@ -180,6 +196,8 @@ impl Config {
             media_gateway_api_key,
             s3,
             bunny_cdn_url,
+            bunny_origin_key,
+            bunny_api_key,
             traffic: TrafficLimits {
                 max_daily_bytes,
                 max_monthly_bytes,

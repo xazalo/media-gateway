@@ -1,4 +1,3 @@
-use media_gateway::auth::AuthUser;
 use media_gateway::config::{Config, S3Config, TrafficLimits, VideoConfig};
 
 fn test_config() -> Config {
@@ -17,6 +16,8 @@ fn test_config() -> Config {
             secret_key: "test-secret".to_string(),
         },
         bunny_cdn_url: "https://test.b-cdn.net".to_string(),
+        bunny_origin_key: Some("test-origin-key".to_string()),
+        bunny_api_key: Some("test-api-key".to_string()),
         traffic: TrafficLimits {
             max_daily_bytes: 1_073_741_824,
             max_monthly_bytes: 10_737_418_240,
@@ -44,7 +45,6 @@ fn test_config_from_env() {
 
 #[test]
 fn test_s3_key_generation() {
-    let config = test_config();
     let key = format!("uploads/{}/test.jpg", jiff::Timestamp::now().as_second());
     assert!(key.starts_with("uploads/"));
     assert!(key.ends_with("test.jpg"));

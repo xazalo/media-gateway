@@ -61,15 +61,9 @@ pub async fn handle_upload(
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    let filename = field
-        .file_name()
-        .unwrap_or("file")
-        .to_string();
+    let filename = field.file_name().unwrap_or("file").to_string();
 
-    let data = field
-        .bytes()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let data = field.bytes().await.map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let is_image = IMAGE_TYPES.contains(&content_type.as_str());
     let is_video = VIDEO_TYPES.contains(&content_type.as_str());
@@ -79,7 +73,11 @@ pub async fn handle_upload(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let max_size = if is_video { MAX_VIDEO_BYTES } else { MAX_IMAGE_BYTES };
+    let max_size = if is_video {
+        MAX_VIDEO_BYTES
+    } else {
+        MAX_IMAGE_BYTES
+    };
     if data.len() as u64 > max_size {
         tracing::error!("File too large: {} bytes", data.len());
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -94,6 +92,18 @@ pub async fn handle_upload(
             tracing::error!("Failed to upload: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+
+    // The backend accepts a `storage_key` from the client (via the Nitro proxy),
+    // so record who uploaded it *before* answering: otherwise any authenticated
+    // user could create a media row pointing at somebody else's object (audit R1).
+    if let Err(e) = state.db.record_upload(&key, auth_user.id).await {
+        tracing::error!(key = %key, error = %e, "Failed to record upload binding");
+        // Do not leave an unbound object in the private bucket.
+        if let Err(delete_err) = state.s3.delete(&key).await {
+            tracing::error!(key = %key, error = %delete_err, "Failed to roll back upload");
+        }
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
     tracing::info!(
         user_id = %auth_user.id,

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use axum::{
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
 use dotenvy::dotenv;
@@ -44,6 +44,7 @@ async fn main() -> Result<()> {
         &config.s3.access_key,
         &config.s3.secret_key,
         &config.s3.bucket,
+        &config.bunny_cdn_url,
     )?;
     tracing::info!("Initialized S3 client");
 
@@ -64,20 +65,64 @@ async fn main() -> Result<()> {
             auth::auth_required,
         ));
 
+    // axum 0.7: el catch-all es '*key' (en 0.8 sería '{*key}'). El key
+    // generado lleva barras (uploads/{ts}/{uuid}-{file}); con ':key' o el
+    // literal '{key}' de antes, esta ruta jamás casaba nada => 404.
+    // [SEGURIDAD] Nunca exponer sin la API key interna: antes usaba
+    // `optional_auth` y cualquiera que conociera la key descargaba el objeto.
     let download_router = Router::new()
-        // axum 0.7: el catch-all es '*key' (en 0.8 sería '{*key}'). El key
-        // generado lleva barras (uploads/{ts}/{uuid}-{file}); con ':key' o el
-        // literal '{key}' de antes, esta ruta jamás casaba nada => 404.
         .route("/media/*key", get(routes::download::handle_download))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            auth::optional_auth,
+            auth::internal_api_key_auth,
         ));
 
     let internal_router = Router::new()
         .route(
             "/internal/media/*key",
             get(routes::internal::handle_internal_download),
+        )
+        .route(
+            "/internal/uploads/*key",
+            get(routes::internal::handle_upload_owner),
+        )
+        .route(
+            "/internal/media/*key",
+            delete(routes::cdn::handle_internal_delete),
+        )
+        .route("/internal/purge", post(routes::cdn::handle_internal_purge))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::internal_api_key_auth,
+        ));
+
+    // HTTPS origin for the Bunny Pull Zone: ONLY Internet-facing route of this
+    // service. Requires the shared X-CDN-Origin-Key and serves read-only.
+    let cdn_router = Router::new()
+        .route("/cdn/*key", get(routes::cdn::handle_cdn_download))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::cdn_origin_key_auth,
+        ));
+
+    // El sufijo '/info' es inalcanzable con keys de varias barras, así que
+    // pasa a prefijo propio. También bajo API key: antes no tenía ninguna.
+    let info_router = Router::new()
+        .route("/media-info/*key", get(routes::download::handle_media_info))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::internal_api_key_auth,
+        ));
+
+    // Reset de contadores = operación destructiva: solo desde el backend.
+    let admin_router = Router::new()
+        .route(
+            "/admin/traffic/stats",
+            get(routes::admin::handle_traffic_stats),
+        )
+        .route(
+            "/admin/traffic/reset",
+            post(routes::admin::handle_reset_counters),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -89,21 +134,9 @@ async fn main() -> Result<()> {
         .merge(upload_router)
         .merge(download_router)
         .merge(internal_router)
-        .route(
-            // Idem axum 0.7. El wildcard debe cerrar el path, así que el
-            // sufijo '/info' (inalcanzable con keys de varias barras) pasa a
-            // prefijo propio.
-            "/media-info/*key",
-            get(routes::download::handle_media_info),
-        )
-        .route(
-            "/admin/traffic/stats",
-            get(routes::admin::handle_traffic_stats),
-        )
-        .route(
-            "/admin/traffic/reset",
-            post(routes::admin::handle_reset_counters),
-        )
+        .merge(cdn_router)
+        .merge(info_router)
+        .merge(admin_router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             mw::rate_limit,
@@ -121,7 +154,11 @@ async fn main() -> Result<()> {
     // en cada request; sin esto el middleware de rate-limit no ve la IP del
     // cliente en acceso directo (solo funcionaba detrás de Traefik, que
     // aporta `x-forwarded-for`).
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

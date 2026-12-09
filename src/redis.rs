@@ -29,7 +29,12 @@ impl RedisClient {
     }
 
     // Rate limiting: check if request is allowed
-    pub async fn check_rate_limit(&self, key: &str, max_requests: u32, window_secs: u64) -> Result<bool> {
+    pub async fn check_rate_limit(
+        &self,
+        key: &str,
+        max_requests: u32,
+        window_secs: u64,
+    ) -> Result<bool> {
         let mut conn = self.get_connection().await?;
         let current: u64 = redis::cmd("INCR")
             .arg(key)
@@ -55,8 +60,14 @@ impl RedisClient {
         let key_prefix = format!("traffic:daily:{date}");
 
         let bytes: u64 = conn.get(format!("{}:bytes", key_prefix)).await.unwrap_or(0);
-        let downloads: u64 = conn.get(format!("{}:downloads", key_prefix)).await.unwrap_or(0);
-        let requests: u64 = conn.get(format!("{}:requests", key_prefix)).await.unwrap_or(0);
+        let downloads: u64 = conn
+            .get(format!("{}:downloads", key_prefix))
+            .await
+            .unwrap_or(0);
+        let requests: u64 = conn
+            .get(format!("{}:requests", key_prefix))
+            .await
+            .unwrap_or(0);
 
         Ok(DailyUsage {
             bytes,
@@ -95,7 +106,10 @@ impl RedisClient {
         let key_prefix = format!("traffic:user:{user_id}:{date}");
 
         let bytes: u64 = conn.get(format!("{}:bytes", key_prefix)).await.unwrap_or(0);
-        let downloads: u64 = conn.get(format!("{}:downloads", key_prefix)).await.unwrap_or(0);
+        let downloads: u64 = conn
+            .get(format!("{}:downloads", key_prefix))
+            .await
+            .unwrap_or(0);
 
         Ok(UserDailyUsage { bytes, downloads })
     }
@@ -127,8 +141,14 @@ impl RedisClient {
         let key_prefix = format!("traffic:monthly:{}-{:02}", now.year(), now.month());
 
         let bytes: u64 = conn.get(format!("{}:bytes", key_prefix)).await.unwrap_or(0);
-        let downloads: u64 = conn.get(format!("{}:downloads", key_prefix)).await.unwrap_or(0);
-        let requests: u64 = conn.get(format!("{}:requests", key_prefix)).await.unwrap_or(0);
+        let downloads: u64 = conn
+            .get(format!("{}:downloads", key_prefix))
+            .await
+            .unwrap_or(0);
+        let requests: u64 = conn
+            .get(format!("{}:requests", key_prefix))
+            .await
+            .unwrap_or(0);
 
         Ok(MonthlyUsage {
             bytes,
@@ -192,12 +212,17 @@ mod tests {
     fn traffic_keys_keep_their_format() {
         let d = Date::new(1988, 8, 2).unwrap();
         assert_eq!(format!("traffic:daily:{d}"), "traffic:daily:1988-08-02");
-        assert_eq!(format!("traffic:user:u42:{d}"), "traffic:user:u42:1988-08-02");
+        assert_eq!(
+            format!("traffic:user:u42:{d}"),
+            "traffic:user:u42:1988-08-02"
+        );
     }
 
     #[test]
     fn month_and_rate_limit_keys_zero_pad() {
-        let z = Timestamp::from_second(0).unwrap().to_zoned_datetime(TimeZone::UTC);
+        let z = Timestamp::from_second(0)
+            .unwrap()
+            .to_zoned_datetime(TimeZone::UTC);
         assert_eq!(
             format!("traffic:monthly:{}-{:02}", z.year(), z.month()),
             "traffic:monthly:1970-01"

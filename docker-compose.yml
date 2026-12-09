@@ -44,6 +44,9 @@ services:
       # --- CDN ---
       # Bunny.net CDN URL para generar URLs públicas.
       BUNNY_CDN_URL: ${BUNNY_CDN_URL:?Pon BUNNY_CDN_URL en .env}
+      # Origen protegido / purga (T4; vacío = fail-closed).
+      BUNNY_ORIGIN_KEY: ${BUNNY_ORIGIN_KEY:-}
+      BUNNY_API_KEY: ${BUNNY_API_KEY:-}
       
       # --- Límites de tráfico ---
       TRAFFIC_MAX_DAILY_BYTES: ${TRAFFIC_MAX_DAILY_BYTES:?Pon TRAFFIC_MAX_DAILY_BYTES en .env}

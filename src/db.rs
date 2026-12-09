@@ -19,15 +19,60 @@ impl Database {
         Ok(Self { pool })
     }
 
+    /// Constructor sin conexión inicial, pensado para tests HTTP de middlewares
+    /// que no tocan la base de datos. Producción usa [`Self::new`], que sí
+    /// comprueba la conexión al arrancar.
+    pub fn new_lazy(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect_lazy(database_url)?;
+        Ok(Self { pool })
+    }
+
     pub async fn run_migrations(&self) -> Result<()> {
-        let migration_sql = include_str!("../sql/001_traffic_tracking.sql");
         // `raw_sql` runs the file over the *simple* protocol, which accepts the
-        // multiple statements in 001_traffic_tracking.sql (`sqlx::query` would
-        // fail with "cannot insert multiple commands into a prepared
-        // statement"). The SQL is idempotent (IF NOT EXISTS / ON CONFLICT), so
-        // re-running it on every boot is safe.
-        sqlx::raw_sql(migration_sql).execute(&self.pool).await?;
+        // multiple statements in the SQL files (`sqlx::query` would fail with
+        // "cannot insert multiple commands into a prepared statement"). Both
+        // files are idempotent (IF NOT EXISTS / ON CONFLICT), so re-running them
+        // on every boot is safe.
+        for migration_sql in [
+            include_str!("../sql/001_traffic_tracking.sql"),
+            include_str!("../sql/002_upload_binding.sql"),
+        ] {
+            sqlx::raw_sql(migration_sql).execute(&self.pool).await?;
+        }
         Ok(())
+    }
+
+    /// Records which authenticated user uploaded an object key.
+    ///
+    /// The key is generated server-side with a UUID v4 (`S3Client::generate_key`),
+    /// so a collision is not expected; still, refuse to rebind an existing key
+    /// to a different user instead of silently trusting the second caller.
+    pub async fn record_upload(&self, key: &str, user_id: Uuid) -> Result<()> {
+        let result = sqlx::query(
+            "INSERT INTO media_uploads (storage_key, user_id) VALUES ($1, $2) \
+             ON CONFLICT (storage_key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+
+        if result.rows_affected() == 0 && self.upload_owner(key).await? != Some(user_id) {
+            anyhow::bail!("storage_key already bound to another user");
+        }
+        Ok(())
+    }
+
+    /// Owner of an uploaded key, if the key was ever recorded.
+    pub async fn upload_owner(&self, key: &str) -> Result<Option<Uuid>> {
+        let row: Option<(Uuid,)> =
+            sqlx::query_as("SELECT user_id FROM media_uploads WHERE storage_key = $1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(user_id,)| user_id))
     }
 
     // Daily traffic counters
@@ -103,12 +148,11 @@ impl Database {
 
     // Get daily traffic stats
     pub async fn get_daily_stats(&self, date: Date) -> Result<DailyStats> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT metric_type, count FROM traffic_daily WHERE date = $1",
-        )
-        .bind(PgDate::from(date))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT metric_type, count FROM traffic_daily WHERE date = $1")
+                .bind(PgDate::from(date))
+                .fetch_all(&self.pool)
+                .await?;
 
         let mut stats = DailyStats::default();
         for (metric, count) in rows {
@@ -124,12 +168,11 @@ impl Database {
 
     // Get monthly traffic stats
     pub async fn get_monthly_stats(&self, month: Date) -> Result<MonthlyStats> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT metric_type, count FROM traffic_monthly WHERE month = $1",
-        )
-        .bind(PgDate::from(month))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT metric_type, count FROM traffic_monthly WHERE month = $1")
+                .bind(PgDate::from(month))
+                .fetch_all(&self.pool)
+                .await?;
 
         let mut stats = MonthlyStats::default();
         for (metric, count) in rows {
@@ -144,11 +187,7 @@ impl Database {
     }
 
     // Get user daily stats
-    pub async fn get_user_daily_stats(
-        &self,
-        date: Date,
-        user_id: Uuid,
-    ) -> Result<UserDailyStats> {
+    pub async fn get_user_daily_stats(&self, date: Date, user_id: Uuid) -> Result<UserDailyStats> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT metric_type, count FROM traffic_user_daily WHERE date = $1 AND user_id = $2",
         )
@@ -168,11 +207,27 @@ impl Database {
         Ok(stats)
     }
 
+    /// Removes the key↔user binding when the object is deleted, so a stale
+    /// key can never be bound again to a different user.
+    pub async fn delete_upload(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM media_uploads WHERE storage_key = $1")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // Reset counters (for testing)
     pub async fn reset_all_counters(&self) -> Result<()> {
-        sqlx::query("DELETE FROM traffic_daily").execute(&self.pool).await?;
-        sqlx::query("DELETE FROM traffic_monthly").execute(&self.pool).await?;
-        sqlx::query("DELETE FROM traffic_user_daily").execute(&self.pool).await?;
+        sqlx::query("DELETE FROM traffic_daily")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM traffic_monthly")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM traffic_user_daily")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }

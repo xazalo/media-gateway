@@ -48,6 +48,8 @@ multer = "3.0"
 # HTTP
 http = "1.0"
 bytes = "1.5"
+# Bunny management API (cache purge)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # Auth
 jsonwebtoken = "9"

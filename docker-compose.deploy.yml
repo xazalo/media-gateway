@@ -17,7 +17,7 @@
 #
 # Migraciones: aplica sql/001_traffic_tracking.sql al arrancar (raw_sql en
 # src/db.rs — antes el servicio no arrancaba). DB dedicada `postgres-media`
-# (base media_gateway) y Redis compartido, en `clubify-internal` → ver
+# (base media_gateway) y Redis compartido, en `dokploy-network` → ver
 # ../microservices/README.md del monorepo.
 #
 # Imagen: se construye en local con el Dockerfile del repo (multi-stage,
@@ -37,7 +37,7 @@ services:
       HOST: "0.0.0.0"
       PORT: "3004"
       RUST_LOG: ${RUST_LOG:-info}
-      # --- Datos (red clubify-internal): base DEDICADA + Redis compartido ---
+      # --- Datos (red dokploy-network): base DEDICADA + Redis compartido ---
       DATABASE_URL: postgres://clubify:${POSTGRES_PASSWORD:?Pon POSTGRES_PASSWORD en .env}@postgres-media:5432/media_gateway
       REDIS_URL: redis://redis:6379
       # ⚠ Idéntico al JWT_SECRET del backend: si difiere, todos los uploads
@@ -48,7 +48,7 @@ services:
       # ⚠ Obligatoria desde 79298ca: sin ella el servicio NO arranca
       #   (Config::from_env hace bail). Debe coincidir con la
       #   MEDIA_GATEWAY_API_KEY del backend. Generar: openssl rand -hex 32
-      MEDIA_GATEWAY_API_KEY: ${MEDIA_…?Pon MEDIA_GATEWAY_API_KEY en .env}
+      MEDIA_GATEWAY_API_KEY: ${MEDIA_GATEWAY_API_KEY:?Pon MEDIA_GATEWAY_API_KEY en .env}
 
       # --- Hetzner Object Storage (S3) ---
       S3_ENDPOINT: ${S3_ENDPOINT:?Pon S3_ENDPOINT (https://fsn1.your-objectstorage.com) en .env}
@@ -60,6 +60,13 @@ services:
       # --- Bunny CDN (URL pública que se devuelve en cada upload) ---
       BUNNY_CDN_URL: ${BUNNY_CDN_URL:?Pon BUNNY_CDN_URL (https://tudominio.b-cdn.net) en .env}
 
+      # --- Origen protegido / purga (T4; vacío = fail-closed) ---
+      # Secreto que Bunny manda en X-CDN-Origin-Key en cada pull del origen.
+      # Sin él, GET /cdn/*key responde 503: el origen nunca queda público.
+      BUNNY_ORIGIN_KEY: ${BUNNY_ORIGIN_KEY:-}
+      # API key de gestión para POST /internal/purge (T7). Sin ella, 503.
+      BUNNY_API_KEY: ${BUNNY_API_KEY:-}
+
       # --- Límites de tráfico (100 GB/día · 2 TB/mes · 10 GB/día usuario) ---
       TRAFFIC_MAX_DAILY_BYTES: ${TRAFFIC_MAX_DAILY_BYTES:-107374182400}
       TRAFFIC_MAX_MONTHLY_BYTES: ${TRAFFIC_MAX_MONTHLY_BYTES:-2199023255552}
@@ -69,16 +76,20 @@ services:
       TRAFFIC_MAX_REQUESTS_PER_HOUR: ${TRAFFIC_MAX_REQUESTS_PER_HOUR:-5000}
 
       # --- Video processing (pendiente de implementar; off) ---
+      # Config::from_env exige las 3: aunque el procesado esté desactivado,
+      # sin VIDEO_MAX_UPLOAD_SIZE / VIDEO_QUALITIES el servicio NO arranca.
       VIDEO_PROCESSING_ENABLED: ${VIDEO_PROCESSING_ENABLED:-false}
+      VIDEO_MAX_UPLOAD_SIZE: ${VIDEO_MAX_UPLOAD_SIZE:-524288000}
+      VIDEO_QUALITIES: ${VIDEO_QUALITIES:-360p,720p,1080p}
     ports:
       # Solo loopback; el tráfico de usuarios va por Bunny CDN, no por aquí.
       - "127.0.0.1:${MEDIA_PORT:-3004}:3004"
     networks:
-      - clubify-internal
+      # La red real y única es dokploy-network (la crea/gestiona Dokploy y en
+      # ella están postgres-media, redis y el backend). `clubify-internal` era
+      # un remanente sin servicios: si no existe, el despliegue falla.
       - dokploy-network
 
 networks:
-  clubify-internal:
-    external: true
   dokploy-network:
     external: true

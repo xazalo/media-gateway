@@ -79,6 +79,10 @@ async fn main() -> Result<()> {
             "/internal/media/*key",
             get(routes::internal::handle_internal_download),
         )
+        .route(
+            "/internal/uploads/*key",
+            get(routes::internal::handle_upload_owner),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::internal_api_key_auth,

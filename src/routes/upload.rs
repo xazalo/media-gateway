@@ -95,6 +95,18 @@ pub async fn handle_upload(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
+    // The backend accepts a `storage_key` from the client (via the Nitro proxy),
+    // so record who uploaded it *before* answering: otherwise any authenticated
+    // user could create a media row pointing at somebody else's object (audit R1).
+    if let Err(e) = state.db.record_upload(&key, auth_user.id).await {
+        tracing::error!(key = %key, error = %e, "Failed to record upload binding");
+        // Do not leave an unbound object in the private bucket.
+        if let Err(delete_err) = state.s3.delete(&key).await {
+            tracing::error!(key = %key, error = %delete_err, "Failed to roll back upload");
+        }
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     tracing::info!(
         user_id = %auth_user.id,
         key = %key,

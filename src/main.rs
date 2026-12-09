@@ -108,10 +108,7 @@ async fn main() -> Result<()> {
     // El sufijo '/info' es inalcanzable con keys de varias barras, así que
     // pasa a prefijo propio. También bajo API key: antes no tenía ninguna.
     let info_router = Router::new()
-        .route(
-            "/media-info/*key",
-            get(routes::download::handle_media_info),
-        )
+        .route("/media-info/*key", get(routes::download::handle_media_info))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::internal_api_key_auth,
@@ -157,7 +154,11 @@ async fn main() -> Result<()> {
     // en cada request; sin esto el middleware de rate-limit no ve la IP del
     // cliente en acceso directo (solo funcionaba detrás de Traefik, que
     // aporta `x-forwarded-for`).
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

@@ -54,9 +54,7 @@ impl IntoResponse for AuthError {
             AuthError::InvalidToken => {
                 (StatusCode::UNAUTHORIZED, "invalid authentication token").into_response()
             }
-            AuthError::TokenExpired => {
-                (StatusCode::UNAUTHORIZED, "token expired").into_response()
-            }
+            AuthError::TokenExpired => (StatusCode::UNAUTHORIZED, "token expired").into_response(),
         }
     }
 }
@@ -91,7 +89,9 @@ where
     fn from_request_parts<'life0, 'life1, 'async_trait>(
         parts: &'life0 mut http::request::Parts,
         _state: &'life1 S,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Rejection>> + Send + 'async_trait>>
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self, Self::Rejection>> + Send + 'async_trait>,
+    >
     where
         'life0: 'async_trait,
         'life1: 'async_trait,

@@ -19,6 +19,16 @@ impl Database {
         Ok(Self { pool })
     }
 
+    /// Constructor sin conexión inicial, pensado para tests HTTP de middlewares
+    /// que no tocan la base de datos. Producción usa [`Self::new`], que sí
+    /// comprueba la conexión al arrancar.
+    pub fn new_lazy(database_url: &str) -> Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect_lazy(database_url)?;
+        Ok(Self { pool })
+    }
+
     pub async fn run_migrations(&self) -> Result<()> {
         // `raw_sql` runs the file over the *simple* protocol, which accepts the
         // multiple statements in the SQL files (`sqlx::query` would fail with
@@ -138,12 +148,11 @@ impl Database {
 
     // Get daily traffic stats
     pub async fn get_daily_stats(&self, date: Date) -> Result<DailyStats> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT metric_type, count FROM traffic_daily WHERE date = $1",
-        )
-        .bind(PgDate::from(date))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT metric_type, count FROM traffic_daily WHERE date = $1")
+                .bind(PgDate::from(date))
+                .fetch_all(&self.pool)
+                .await?;
 
         let mut stats = DailyStats::default();
         for (metric, count) in rows {
@@ -159,12 +168,11 @@ impl Database {
 
     // Get monthly traffic stats
     pub async fn get_monthly_stats(&self, month: Date) -> Result<MonthlyStats> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT metric_type, count FROM traffic_monthly WHERE month = $1",
-        )
-        .bind(PgDate::from(month))
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT metric_type, count FROM traffic_monthly WHERE month = $1")
+                .bind(PgDate::from(month))
+                .fetch_all(&self.pool)
+                .await?;
 
         let mut stats = MonthlyStats::default();
         for (metric, count) in rows {
@@ -179,11 +187,7 @@ impl Database {
     }
 
     // Get user daily stats
-    pub async fn get_user_daily_stats(
-        &self,
-        date: Date,
-        user_id: Uuid,
-    ) -> Result<UserDailyStats> {
+    pub async fn get_user_daily_stats(&self, date: Date, user_id: Uuid) -> Result<UserDailyStats> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT metric_type, count FROM traffic_user_daily WHERE date = $1 AND user_id = $2",
         )
@@ -215,9 +219,15 @@ impl Database {
 
     // Reset counters (for testing)
     pub async fn reset_all_counters(&self) -> Result<()> {
-        sqlx::query("DELETE FROM traffic_daily").execute(&self.pool).await?;
-        sqlx::query("DELETE FROM traffic_monthly").execute(&self.pool).await?;
-        sqlx::query("DELETE FROM traffic_user_daily").execute(&self.pool).await?;
+        sqlx::query("DELETE FROM traffic_daily")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM traffic_monthly")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM traffic_user_daily")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 }

@@ -104,17 +104,33 @@ impl TrafficTracker {
         let today = today_utc();
         let month_start = today.first_of_month();
 
-        self.db.increment_daily_traffic(today, "bytes", bytes as i64).await?;
-        self.db.increment_daily_traffic(today, "downloads", 1).await?;
-        self.db.increment_daily_traffic(today, "requests", 1).await?;
+        self.db
+            .increment_daily_traffic(today, "bytes", bytes as i64)
+            .await?;
+        self.db
+            .increment_daily_traffic(today, "downloads", 1)
+            .await?;
+        self.db
+            .increment_daily_traffic(today, "requests", 1)
+            .await?;
 
-        self.db.increment_monthly_traffic(month_start, "bytes", bytes as i64).await?;
-        self.db.increment_monthly_traffic(month_start, "downloads", 1).await?;
-        self.db.increment_monthly_traffic(month_start, "requests", 1).await?;
+        self.db
+            .increment_monthly_traffic(month_start, "bytes", bytes as i64)
+            .await?;
+        self.db
+            .increment_monthly_traffic(month_start, "downloads", 1)
+            .await?;
+        self.db
+            .increment_monthly_traffic(month_start, "requests", 1)
+            .await?;
 
         if let Some(uid) = user_id {
-            self.db.increment_user_daily_traffic(today, uid, "bytes", bytes as i64).await?;
-            self.db.increment_user_daily_traffic(today, uid, "downloads", 1).await?;
+            self.db
+                .increment_user_daily_traffic(today, uid, "bytes", bytes as i64)
+                .await?;
+            self.db
+                .increment_user_daily_traffic(today, uid, "downloads", 1)
+                .await?;
         }
 
         Ok(())
@@ -128,13 +144,17 @@ impl TrafficTracker {
         user_daily: &Option<crate::redis::UserDailyUsage>,
     ) -> LimitAction {
         let daily_bytes_pct = (daily.bytes as f64 / self.limits.max_daily_bytes as f64) * 100.0;
-        let monthly_bytes_pct = (monthly.bytes as f64 / self.limits.max_monthly_bytes as f64) * 100.0;
-        let daily_downloads_pct = (daily.downloads as f64 / self.limits.max_daily_downloads as f64) * 100.0;
+        let monthly_bytes_pct =
+            (monthly.bytes as f64 / self.limits.max_monthly_bytes as f64) * 100.0;
+        let daily_downloads_pct =
+            (daily.downloads as f64 / self.limits.max_daily_downloads as f64) * 100.0;
 
         // Check user limits
         if let Some(user) = user_daily {
-            let user_bytes_pct = (user.bytes as f64 / self.limits.max_user_daily_bytes as f64) * 100.0;
-            let user_downloads_pct = (user.downloads as f64 / self.limits.max_user_daily_downloads as f64) * 100.0;
+            let user_bytes_pct =
+                (user.bytes as f64 / self.limits.max_user_daily_bytes as f64) * 100.0;
+            let user_downloads_pct =
+                (user.downloads as f64 / self.limits.max_user_daily_downloads as f64) * 100.0;
 
             if user_bytes_pct >= 100.0 || user_downloads_pct >= 100.0 {
                 return LimitAction::BlockNew; // Block this user
@@ -142,7 +162,9 @@ impl TrafficTracker {
         }
 
         // Check global limits
-        let max_pct = daily_bytes_pct.max(monthly_bytes_pct).max(daily_downloads_pct);
+        let max_pct = daily_bytes_pct
+            .max(monthly_bytes_pct)
+            .max(daily_downloads_pct);
 
         if max_pct >= 100.0 {
             LimitAction::BlockAll

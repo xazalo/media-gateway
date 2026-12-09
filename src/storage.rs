@@ -55,12 +55,7 @@ impl S3Client {
     }
 
     // Upload file to S3
-    pub async fn upload(
-        &self,
-        key: &str,
-        data: Bytes,
-        content_type: &str,
-    ) -> Result<()> {
+    pub async fn upload(&self, key: &str, data: Bytes, content_type: &str) -> Result<()> {
         let body = ByteStream::from(data.clone());
 
         self.client

@@ -26,7 +26,9 @@ pub fn is_allowed_key(key: &str) -> bool {
         && !key.contains('#')
         && !key.contains('\\')
         && !key.contains('\0')
-        && key.split('/').all(|segment| !segment.is_empty() && segment != ".")
+        && key
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != ".")
 }
 
 /// `GET /cdn/*key` — read-only HTTPS origin for the Bunny Pull Zone.
@@ -145,7 +147,9 @@ mod tests {
 
     #[test]
     fn accepts_generated_upload_keys() {
-        assert!(is_allowed_key("uploads/1730000000/550e8400-e29b-41d4-a716-446655440000-foto.jpg"));
+        assert!(is_allowed_key(
+            "uploads/1730000000/550e8400-e29b-41d4-a716-446655440000-foto.jpg"
+        ));
         assert!(is_allowed_key("uploads/1730000000/uuid-video.mp4"));
     }
 

@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod media_sanitize;
 pub mod middleware;
 pub mod redis;
 pub mod routes;

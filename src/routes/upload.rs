@@ -6,6 +6,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthUser;
+use crate::media_sanitize;
 use crate::AppState;
 
 const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
@@ -16,7 +17,8 @@ const IMAGE_TYPES: &[&str] = &[
     "image/png",
     "image/webp",
     "image/gif",
-    "image/svg+xml",
+    // SVG queda excluido: es un documento XML activo (XSS almacenado) y el
+    // proxy Nitro ya lo rechaza. El gateway no debe ser más permisivo.
 ];
 
 const VIDEO_TYPES: &[&str] = &[
@@ -83,10 +85,29 @@ pub async fn handle_upload(
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
 
+    // El `Content-Type` del multipart lo controla el cliente: se comprueba la
+    // firma real y, en imágenes, se eliminan EXIF/GPS, XMP, IPTC y comentarios
+    // antes de que los bytes lleguen al bucket (y por tanto a la CDN/descargas).
+    if !media_sanitize::matches_magic(&content_type, &data) {
+        tracing::error!(
+            "Declared MIME does not match file signature: {}",
+            content_type
+        );
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let clean = if is_image {
+        media_sanitize::strip_image_metadata(&content_type, &data).ok_or_else(|| {
+            tracing::error!("Invalid or truncated image: {}", content_type);
+            StatusCode::BAD_REQUEST
+        })?
+    } else {
+        data.clone()
+    };
+
     let key = state.s3.generate_key(&filename);
     state
         .s3
-        .upload(&key, data.clone(), &content_type)
+        .upload(&key, clean.clone(), &content_type)
         .await
         .map_err(|e| {
             tracing::error!("Failed to upload: {}", e);
@@ -108,9 +129,10 @@ pub async fn handle_upload(
     tracing::info!(
         user_id = %auth_user.id,
         key = %key,
-        size = data.len(),
+        size = clean.len(),
+        original_size = data.len(),
         mime = %content_type,
-        "File uploaded"
+        "File uploaded (metadata stripped)"
     );
 
     // Return storage_key for backend to create media record
@@ -118,7 +140,7 @@ pub async fn handle_upload(
     Ok(Json(UploadResponse {
         url: String::new(), // Will be set by backend after creating media record
         storage_key: key,
-        size: data.len() as u64,
+        size: clean.len() as u64,
         mime_type: content_type,
         filename,
         media_id: None, // Will be set by backend

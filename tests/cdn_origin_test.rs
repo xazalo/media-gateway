@@ -30,6 +30,7 @@ async fn state(origin_key: Option<&str>) -> AppState {
         redis_url: "redis://127.0.0.1:1".to_string(),
         jwt_secret: "test-secret".to_string(),
         media_gateway_api_key: "test-api-key".to_string(),
+        backend_internal_url: "http://backend:3000".to_string(),
         s3: S3Config {
             endpoint: "https://invalid.example.invalid".to_string(),
             bucket: "test-bucket".to_string(),
@@ -38,6 +39,8 @@ async fn state(origin_key: Option<&str>) -> AppState {
             secret_key: "secret".to_string(),
         },
         bunny_cdn_url: "https://test.b-cdn.net".to_string(),
+        bunny_edge_auth_confirmed: true,
+        trusted_proxy_ips: vec![],
         bunny_origin_key: origin_key.map(str::to_string),
         bunny_api_key: None,
         traffic: TrafficLimits {
@@ -56,7 +59,7 @@ async fn state(origin_key: Option<&str>) -> AppState {
     };
     AppState {
         db: Database::new_lazy(&config.database_url).unwrap(),
-        redis: RedisClient::new(&config.redis_url).await.unwrap(),
+        redis: RedisClient::new_lazy(&config.redis_url).unwrap(),
         s3: S3Client::new(
             &config.s3.endpoint,
             &config.s3.region,
@@ -129,5 +132,39 @@ async fn origin_protection_does_not_leak_to_other_routes() {
     assert_eq!(
         get_path(state(Some("s3cret")).await, "/media/uploads/1/x.jpg", None).await,
         StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn shared_key_does_not_enable_unconfirmed_edge() {
+    let mut s = state(Some("s3cret")).await;
+    s.config.bunny_edge_auth_confirmed = false;
+    assert_eq!(
+        get_path(s, "/cdn/uploads/1/x.jpg", Some("s3cret")).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn real_cdn_handler_denies_mutable_media_even_with_origin_key() {
+    let state = state(Some("origin-secret")).await;
+    let app = Router::new()
+        .route(
+            "/cdn/*key",
+            get(media_gateway::routes::cdn::handle_cdn_download),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::cdn_origin_key_auth,
+        ))
+        .with_state(state);
+    let request = Request::builder()
+        .uri("/cdn/uploads/1/test.jpg")
+        .header("X-CDN-Origin-Key", "origin-secret")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
     );
 }

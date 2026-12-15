@@ -43,6 +43,9 @@ pub enum AuthError {
     MissingToken,
     InvalidToken,
     TokenExpired,
+    RateLimited,
+    Unavailable,
+    PreconditionRequired,
 }
 
 impl IntoResponse for AuthError {
@@ -54,6 +57,9 @@ impl IntoResponse for AuthError {
             AuthError::InvalidToken => {
                 (StatusCode::UNAUTHORIZED, "invalid authentication token").into_response()
             }
+            AuthError::RateLimited => StatusCode::TOO_MANY_REQUESTS.into_response(),
+            AuthError::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED.into_response(),
+            AuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             AuthError::TokenExpired => (StatusCode::UNAUTHORIZED, "token expired").into_response(),
         }
     }
@@ -76,8 +82,62 @@ pub async fn auth_required(
 
     let claims = AuthUser::verify_token(token, &state.config.jwt_secret)?;
 
-    req.extensions_mut().insert(AuthUser { id: claims.sub });
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.redis.check_hourly_rate_limit(
+            &format!("user:{}", claims.sub),
+            state.config.traffic.max_requests_per_hour,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Err(AuthError::RateLimited),
+        _ => return Err(AuthError::Unavailable),
+    }
+    // Fail closed on network errors and enforce live backend policy on every upload.
+    #[derive(Deserialize)]
+    struct Validated {
+        user_id: Uuid,
+    }
+    let response = backend_http()
+        .post(format!(
+            "{}/internal/auth/validate-upload",
+            state.config.backend_internal_url
+        ))
+        .header("X-API-Key", &state.config.media_gateway_api_key)
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|_| AuthError::Unavailable)?;
+    match response.status() {
+        StatusCode::OK => {}
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(AuthError::InvalidToken),
+        StatusCode::PRECONDITION_REQUIRED => return Err(AuthError::PreconditionRequired),
+        StatusCode::TOO_MANY_REQUESTS => return Err(AuthError::RateLimited),
+        _ => return Err(AuthError::Unavailable),
+    }
+    let validated: Validated = response.json().await.map_err(|_| AuthError::Unavailable)?;
+    if validated.user_id != claims.sub {
+        return Err(AuthError::InvalidToken);
+    }
+    req.extensions_mut().insert(AuthUser {
+        id: validated.user_id,
+    });
     Ok(next.run(req).await)
+}
+
+pub(crate) fn backend_http() -> &'static reqwest::Client {
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("backend HTTP client")
+    })
 }
 
 impl<S> FromRequestParts<S> for AuthUser
@@ -134,7 +194,9 @@ pub async fn internal_api_key_auth(
         .and_then(|v| v.to_str().ok())
         .ok_or(AuthError::MissingToken)?;
 
-    if !constant_time_eq(api_key, &state.config.media_gateway_api_key) {
+    if state.config.media_gateway_api_key.trim().is_empty()
+        || !constant_time_eq(api_key, &state.config.media_gateway_api_key)
+    {
         return Err(AuthError::InvalidToken);
     }
 
@@ -169,6 +231,9 @@ pub async fn cdn_origin_key_auth(
     req: axum::extract::Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    if !state.config.bunny_edge_auth_confirmed {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     origin_key_matches(req.headers(), state.config.bunny_origin_key.as_deref())?;
     Ok(next.run(req).await)
 }

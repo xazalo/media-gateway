@@ -1,85 +1,85 @@
-use media_gateway::config::{Config, S3Config, TrafficLimits, VideoConfig};
+use media_gateway::{
+    config::Config,
+    routes::{cdn::is_allowed_key, upload::body_limit},
+    storage::generate_key,
+};
 
-fn test_config() -> Config {
-    Config {
-        host: "127.0.0.1".to_string(),
-        port: 0,
-        media_gateway_api_key: "test-media-gateway-key".to_string(),
-        database_url: "postgres://test:test@localhost/test".to_string(),
-        redis_url: "redis://localhost:6379".to_string(),
-        jwt_secret: "test-secret-key-for-testing".to_string(),
-        s3: S3Config {
-            endpoint: "https://test.example.com".to_string(),
-            bucket: "test-bucket".to_string(),
-            region: "us-east-1".to_string(),
-            access_key: "test-key".to_string(),
-            secret_key: "test-secret".to_string(),
-        },
-        bunny_cdn_url: "https://test.b-cdn.net".to_string(),
-        bunny_origin_key: Some("test-origin-key".to_string()),
-        bunny_api_key: Some("test-api-key".to_string()),
-        traffic: TrafficLimits {
-            max_daily_bytes: 1_073_741_824,
-            max_monthly_bytes: 10_737_418_240,
-            max_daily_downloads: 1000,
-            max_user_daily_bytes: 100_000_000,
-            max_user_daily_downloads: 100,
-            max_requests_per_hour: 100,
-        },
-        video: VideoConfig {
-            enabled: false,
-            max_upload_size: 60_000_000,
-            qualities: vec!["360p".to_string(), "720p".to_string()],
-        },
+#[test]
+fn actual_config_from_env() {
+    // This test is the only environment-mutating test in this integration binary.
+    let vars = [
+        ("HOST", "127.0.0.1"),
+        ("PORT", "3004"),
+        ("DATABASE_URL", "postgres://test:test@localhost/test"),
+        ("REDIS_URL", "redis://localhost:6379"),
+        ("JWT_SECRET", "a-strong-enough-test-secret-1234567890"),
+        (
+            "MEDIA_GATEWAY_API_KEY",
+            "another-strong-test-secret-1234567890",
+        ),
+        ("BACKEND_INTERNAL_URL", "http://backend:3000"),
+        ("S3_ENDPOINT", "https://test.example.com"),
+        ("S3_BUCKET", "test-bucket"),
+        ("S3_REGION", "fsn1"),
+        ("S3_ACCESS_KEY", "test-access"),
+        ("S3_SECRET_KEY", "test-secret"),
+        ("BUNNY_CDN_URL", ""),
+        ("BUNNY_EDGE_AUTH_CONFIRMED", "false"),
+        ("BUNNY_ORIGIN_KEY", ""),
+        ("BUNNY_API_KEY", ""),
+        ("TRUSTED_PROXY_IPS", ""),
+        ("TRAFFIC_MAX_DAILY_BYTES", "100"),
+        ("TRAFFIC_MAX_MONTHLY_BYTES", "1000"),
+        ("TRAFFIC_MAX_DAILY_DOWNLOADS", "10"),
+        ("TRAFFIC_MAX_USER_DAILY_BYTES", "50"),
+        ("TRAFFIC_MAX_USER_DAILY_DOWNLOADS", "5"),
+        ("TRAFFIC_MAX_REQUESTS_PER_HOUR", "20"),
+        ("VIDEO_PROCESSING_ENABLED", "false"),
+        ("VIDEO_MAX_UPLOAD_SIZE", "62914560"),
+        ("VIDEO_QUALITIES", "360p,720p"),
+    ];
+    for (key, value) in vars {
+        std::env::set_var(key, value);
     }
+    let c = Config::from_env().expect("valid configuration");
+    assert_eq!(c.port, 3004);
+    assert_eq!(c.video.max_upload_size, 62914560);
+    assert!(!c.bunny_edge_auth_confirmed);
+    assert!(c.bunny_cdn_url.is_empty());
+    std::env::set_var("BUNNY_EDGE_AUTH_CONFIRMED", "true");
+    assert!(Config::from_env().is_err());
+    std::env::set_var("BUNNY_EDGE_AUTH_CONFIRMED", "false");
+    std::env::set_var("VIDEO_MAX_UPLOAD_SIZE", "999999999");
+    assert!(Config::from_env().is_err());
+    std::env::set_var("VIDEO_MAX_UPLOAD_SIZE", "62914560");
+    std::env::set_var("MEDIA_GATEWAY_API_KEY", "");
+    assert!(Config::from_env().is_err());
 }
 
 #[test]
-fn test_config_from_env() {
-    let config = test_config();
-    assert_eq!(config.host, "127.0.0.1");
-    assert_eq!(config.port, 0);
-    assert_eq!(config.bunny_cdn_url, "https://test.b-cdn.net");
-    assert_eq!(config.traffic.max_daily_bytes, 1_073_741_824);
+fn actual_key_generator() {
+    for (mime, ext) in [
+        ("image/jpeg", "jpg"),
+        ("image/png", "png"),
+        ("image/webp", "webp"),
+        ("image/gif", "gif"),
+        ("video/mp4", "mp4"),
+        ("video/webm", "webm"),
+        ("video/quicktime", "mov"),
+        ("video/x-m4v", "m4v"),
+        ("video/ogg", "ogv"),
+    ] {
+        let key = generate_key(mime).unwrap();
+        assert!(is_allowed_key(&key));
+        assert!(key.ends_with(&format!(".{ext}")));
+        assert_ne!(key, generate_key(mime).unwrap());
+        assert_eq!(key.split('/').count(), 3);
+    }
+    assert!(generate_key("image/svg+xml").is_none());
 }
 
 #[test]
-fn test_s3_key_generation() {
-    let key = format!("uploads/{}/test.jpg", jiff::Timestamp::now().as_second());
-    assert!(key.starts_with("uploads/"));
-    assert!(key.ends_with("test.jpg"));
-}
-
-#[test]
-fn test_cdn_url_generation() {
-    let config = test_config();
-    let key = "uploads/123/test.jpg";
-    let cdn_url = format!("{}/{}", config.bunny_cdn_url, key);
-    assert_eq!(cdn_url, "https://test.b-cdn.net/uploads/123/test.jpg");
-}
-
-#[test]
-fn test_traffic_limits_thresholds() {
-    let limits = TrafficLimits {
-        max_daily_bytes: 100,
-        max_monthly_bytes: 1000,
-        max_daily_downloads: 10,
-        max_user_daily_bytes: 50,
-        max_user_daily_downloads: 5,
-        max_requests_per_hour: 20,
-    };
-
-    assert_eq!(limits.max_daily_bytes, 100);
-    assert_eq!(limits.max_monthly_bytes, 1000);
-    assert_eq!(limits.max_daily_downloads, 10);
-    assert_eq!(limits.max_user_daily_bytes, 50);
-    assert_eq!(limits.max_user_daily_downloads, 5);
-    assert_eq!(limits.max_requests_per_hour, 20);
-}
-
-#[test]
-fn test_jwt_secret_is_configured() {
-    let config = test_config();
-    assert!(!config.jwt_secret.is_empty());
-    assert_ne!(config.jwt_secret, "dev-insecure-user-secret-change-me");
+fn multipart_limit_accounts_for_overhead() {
+    assert_eq!(body_limit(60 * 1024 * 1024), 61 * 1024 * 1024);
+    assert_eq!(body_limit(1), 16 * 1024 * 1024);
 }

@@ -4,8 +4,7 @@
 # Proyecto Dokploy: `clubify-media` → repo CHAT-CLUBIFY, Compose Path:
 # docker-compose.yml. Dominio: media.tudominio.eu → puerto interno 3004.
 #
-# ⚠ TODAS las variables son OBLIGATORIAS. No hay defaults.
-#   Si falta alguna, el servicio NO arrancará.
+# Variables obligatorias salvo las marcadas con defaults en el compose.
 # =============================================================================
 
 name: clubify-media
@@ -33,6 +32,8 @@ services:
       # --- Seguridad ---
       # Debe coincidir con JWT_SECRET del backend.
       JWT_SECRET: ${JWT_SECRET:?Pon JWT_SECRET en .env}
+      MEDIA_GATEWAY_API_KEY: ${MEDIA_GATEWAY_API_KEY:?Pon MEDIA_GATEWAY_API_KEY en .env}
+      BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:?Set BACKEND_INTERNAL_URL}
       
       # --- S3 (Hetzner Object Storage) ---
       S3_ENDPOINT: ${S3_ENDPOINT:?Pon S3_ENDPOINT en .env}
@@ -43,8 +44,10 @@ services:
       
       # --- CDN ---
       # Bunny.net CDN URL para generar URLs públicas.
-      BUNNY_CDN_URL: ${BUNNY_CDN_URL:?Pon BUNNY_CDN_URL en .env}
+      BUNNY_CDN_URL: ${BUNNY_CDN_URL:-}
       # Origen protegido / purga (T4; vacío = fail-closed).
+      BUNNY_EDGE_AUTH_CONFIRMED: ${BUNNY_EDGE_AUTH_CONFIRMED:-false}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       BUNNY_ORIGIN_KEY: ${BUNNY_ORIGIN_KEY:-}
       BUNNY_API_KEY: ${BUNNY_API_KEY:-}
       
@@ -66,7 +69,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/${PORT:-3004}'"]
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 http://127.0.0.1:$${PORT}/health/live || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3

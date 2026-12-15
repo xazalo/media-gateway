@@ -1,5 +1,7 @@
 use anyhow::Result;
 use axum::{
+    extract::{DefaultBodyLimit, State},
+    http::StatusCode,
     middleware,
     routing::{delete, get, post},
     Router,
@@ -35,7 +37,11 @@ async fn main() -> Result<()> {
     let db = Database::new(&config.database_url).await?;
     tracing::info!("Connected to PostgreSQL");
 
-    let redis = RedisClient::new(&config.redis_url).await?;
+    let redis = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        RedisClient::new(&config.redis_url),
+    )
+    .await??;
     tracing::info!("Connected to Redis");
 
     let s3 = S3Client::new(
@@ -58,15 +64,20 @@ async fn main() -> Result<()> {
         config,
     };
 
+    media_gateway::reconciliation::spawn(state.clone());
+
     let upload_router = Router::new()
         .route("/media/upload", post(routes::upload::handle_upload))
+        .layer(DefaultBodyLimit::max(routes::upload::body_limit(
+            state.config.video.max_upload_size,
+        )))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::auth_required,
         ));
 
     // axum 0.7: el catch-all es '*key' (en 0.8 sería '{*key}'). El key
-    // generado lleva barras (uploads/{ts}/{uuid}-{file}); con ':key' o el
+    // generado lleva barras (uploads/{ts}/{uuid}.{ext}); con ':key' o el
     // literal '{key}' de antes, esta ruta jamás casaba nada => 404.
     // [SEGURIDAD] Nunca exponer sin la API key interna: antes usaba
     // `optional_auth` y cualquiera que conociera la key descargaba el objeto.
@@ -96,8 +107,8 @@ async fn main() -> Result<()> {
             auth::internal_api_key_auth,
         ));
 
-    // HTTPS origin for the Bunny Pull Zone: ONLY Internet-facing route of this
-    // service. Requires the shared X-CDN-Origin-Key and serves read-only.
+    // Retired direct delivery route; no mutable media is served from it.
+    // Keep the route and secret middleware for an explicit fail-closed response.
     let cdn_router = Router::new()
         .route("/cdn/*key", get(routes::cdn::handle_cdn_download))
         .layer(middleware::from_fn_with_state(
@@ -131,6 +142,8 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/health", get(health_check))
+        .route("/health/live", get(health_check))
+        .route("/health/ready", get(readiness_check))
         .merge(upload_router)
         .merge(download_router)
         .merge(internal_router)
@@ -165,4 +178,12 @@ async fn main() -> Result<()> {
 
 async fn health_check() -> &'static str {
     "OK"
+}
+
+async fn readiness_check(State(state): State<AppState>) -> StatusCode {
+    let checks = async { tokio::try_join!(state.db.ping(), state.redis.ping(), state.s3.ping()) };
+    match tokio::time::timeout(std::time::Duration::from_secs(5), checks).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }

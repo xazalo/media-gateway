@@ -11,9 +11,7 @@
 # ⚠ PORT=3004 SIEMPRE explícito: el 3003 lo usa la API en Docker. La imagen
 #   ya trae 3004 de default (se corrigió), pero el compose nunca debe depender
 #   del default.
-# ⚠ BUNNY_CDN_URL debe apuntar a un pull zone REAL: la gateway construye con
-#   él la URL que devuelve al cliente; con el default roto los uploads
-#   "funcionan" y las imágenes salen rotas en el navegador.
+# Bunny es opcional; activar solo después de comprobar autenticación en el edge.
 #
 # Migraciones: aplica sql/001_traffic_tracking.sql al arrancar (raw_sql en
 # src/db.rs — antes el servicio no arrancaba). DB dedicada `postgres-media`
@@ -49,6 +47,7 @@ services:
       #   (Config::from_env hace bail). Debe coincidir con la
       #   MEDIA_GATEWAY_API_KEY del backend. Generar: openssl rand -hex 32
       MEDIA_GATEWAY_API_KEY: ${MEDIA_GATEWAY_API_KEY:?Pon MEDIA_GATEWAY_API_KEY en .env}
+      BACKEND_INTERNAL_URL: ${BACKEND_INTERNAL_URL:?Set BACKEND_INTERNAL_URL}
 
       # --- Hetzner Object Storage (S3) ---
       S3_ENDPOINT: ${S3_ENDPOINT:?Pon S3_ENDPOINT (https://fsn1.your-objectstorage.com) en .env}
@@ -58,11 +57,13 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:?Pon S3_SECRET_KEY en .env}
 
       # --- Bunny CDN (URL pública que se devuelve en cada upload) ---
-      BUNNY_CDN_URL: ${BUNNY_CDN_URL:?Pon BUNNY_CDN_URL (https://tudominio.b-cdn.net) en .env}
+      BUNNY_CDN_URL: ${BUNNY_CDN_URL:-}
 
       # --- Origen protegido / purga (T4; vacío = fail-closed) ---
       # Secreto que Bunny manda en X-CDN-Origin-Key en cada pull del origen.
       # Sin él, GET /cdn/*key responde 503: el origen nunca queda público.
+      BUNNY_EDGE_AUTH_CONFIRMED: ${BUNNY_EDGE_AUTH_CONFIRMED:-false}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       BUNNY_ORIGIN_KEY: ${BUNNY_ORIGIN_KEY:-}
       # API key de gestión para POST /internal/purge (T7). Sin ella, 503.
       BUNNY_API_KEY: ${BUNNY_API_KEY:-}
@@ -79,11 +80,16 @@ services:
       # Config::from_env exige las 3: aunque el procesado esté desactivado,
       # sin VIDEO_MAX_UPLOAD_SIZE / VIDEO_QUALITIES el servicio NO arranca.
       VIDEO_PROCESSING_ENABLED: ${VIDEO_PROCESSING_ENABLED:-false}
-      VIDEO_MAX_UPLOAD_SIZE: ${VIDEO_MAX_UPLOAD_SIZE:-524288000}
+      VIDEO_MAX_UPLOAD_SIZE: ${VIDEO_MAX_UPLOAD_SIZE:-62914560}
       VIDEO_QUALITIES: ${VIDEO_QUALITIES:-360p,720p,1080p}
     ports:
       # Solo loopback; el tráfico de usuarios va por Bunny CDN, no por aquí.
       - "127.0.0.1:${MEDIA_PORT:-3004}:3004"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 http://127.0.0.1:$${PORT}/health/live || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     networks:
       # La red real y única es dokploy-network (la crea/gestiona Dokploy y en
       # ella están postgres-media, redis y el backend). `clubify-internal` era

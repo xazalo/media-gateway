@@ -1,6 +1,7 @@
 use axum::{
     extract::{Multipart, State},
     http::StatusCode,
+    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,12 @@ use crate::auth::AuthUser;
 use crate::media_sanitize;
 use crate::AppState;
 
-const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
-const MAX_VIDEO_BYTES: u64 = 60 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+pub fn body_limit(video_max: u64) -> usize {
+    (video_max.max(MAX_IMAGE_BYTES) + 1024 * 1024) as usize
+}
 
 const IMAGE_TYPES: &[&str] = &[
     "image/jpeg",
@@ -50,40 +55,13 @@ pub struct UploadResponse {
 pub async fn handle_upload(
     State(state): State<AppState>,
     auth_user: AuthUser,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<Json<UploadResponse>, StatusCode> {
-    let field = multipart
-        .next_field()
-        .await
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-        .ok_or(StatusCode::BAD_REQUEST)?;
-
-    let content_type = field
-        .content_type()
-        .unwrap_or("application/octet-stream")
-        .to_string();
-
-    let filename = field.file_name().unwrap_or("file").to_string();
-
-    let data = field.bytes().await.map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let is_image = IMAGE_TYPES.contains(&content_type.as_str());
-    let is_video = VIDEO_TYPES.contains(&content_type.as_str());
-
-    if !is_image && !is_video {
-        tracing::error!("Unsupported content type: {}", content_type);
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let max_size = if is_video {
-        MAX_VIDEO_BYTES
-    } else {
-        MAX_IMAGE_BYTES
-    };
-    if data.len() as u64 > max_size {
-        tracing::error!("File too large: {} bytes", data.len());
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
+    let _permit = UPLOAD_SLOTS
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (data, content_type, filename, is_image, max_size) =
+        read_upload(multipart, state.config.video.max_upload_size).await?;
 
     // El `Content-Type` del multipart lo controla el cliente: se comprueba la
     // firma real y, en imágenes, se eliminan EXIF/GPS, XMP, IPTC y comentarios
@@ -104,27 +82,37 @@ pub async fn handle_upload(
         data.clone()
     };
 
-    let key = state.s3.generate_key(&filename);
-    state
-        .s3
-        .upload(&key, clean.clone(), &content_type)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to upload: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    // The backend accepts a `storage_key` from the client (via the Nitro proxy),
-    // so record who uploaded it *before* answering: otherwise any authenticated
-    // user could create a media row pointing at somebody else's object (audit R1).
-    if let Err(e) = state.db.record_upload(&key, auth_user.id).await {
-        tracing::error!(key = %key, error = %e, "Failed to record upload binding");
-        // Do not leave an unbound object in the private bucket.
-        if let Err(delete_err) = state.s3.delete(&key).await {
-            tracing::error!(key = %key, error = %delete_err, "Failed to roll back upload");
-        }
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    if clean.len() as u64 > max_size {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    let key = state
+        .s3
+        .generate_key(&content_type)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    // Reserve BEFORE PUT; failed/crashed uploads remain unready and are
+    // reconciled after 24h. A duplicate key must never overwrite an object.
+    state
+        .db
+        .record_upload(&key, auth_user.id)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to reserve upload key");
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        state.s3.upload(&key, clean.clone(), &content_type),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    .map_err(|error| {
+        tracing::error!(%error, "S3 upload failed");
+        StatusCode::BAD_GATEWAY
+    })?;
+    state.db.mark_upload_ready(&key).await.map_err(|error| {
+        tracing::error!(%error, "failed to finalize upload; pending reconciliation");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
 
     tracing::info!(
         user_id = %auth_user.id,
@@ -132,7 +120,7 @@ pub async fn handle_upload(
         size = clean.len(),
         original_size = data.len(),
         mime = %content_type,
-        "File uploaded (metadata stripped)"
+        "File uploaded"
     );
 
     // Return storage_key for backend to create media record
@@ -145,4 +133,123 @@ pub async fn handle_upload(
         filename,
         media_id: None, // Will be set by backend
     }))
+}
+
+/// Shared multipart reader; does not need S3/DB/Redis (also used by HTTP tests).
+async fn read_upload(
+    mut multipart: Multipart,
+    video_max: u64,
+) -> Result<(bytes::Bytes, String, String, bool, u64), StatusCode> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mut field = tokio::time::timeout_at(deadline, multipart.next_field())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|e| e.into_response().status())?
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
+    let content_type = field
+        .content_type()
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    let filename = field
+        .file_name()
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_string();
+    if filename.len() > 1024 || filename.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let is_image = IMAGE_TYPES.contains(&content_type.as_str());
+    let is_video = VIDEO_TYPES.contains(&content_type.as_str());
+
+    if !is_image && !is_video {
+        tracing::error!("Unsupported content type: {}", content_type);
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let max_size = if is_video { video_max } else { MAX_IMAGE_BYTES };
+    let mut data = bytes::BytesMut::new();
+    while let Some(chunk) = tokio::time::timeout_at(
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
+        field.chunk(),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|e| e.into_response().status())?
+    {
+        if (data.len() as u64).saturating_add(chunk.len() as u64) > max_size {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    drop(field);
+    if tokio::time::timeout_at(deadline, multipart.next_field())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|e| e.into_response().status())?
+        .is_some()
+        || data.is_empty()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let data = data.freeze();
+
+    Ok((data, content_type, filename, is_image, max_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::DefaultBodyLimit, http::Request, routing::post, Router};
+    use tower::ServiceExt;
+
+    async fn receive(m: Multipart) -> Result<StatusCode, StatusCode> {
+        read_upload(m, 60 * 1024 * 1024).await?;
+        Ok(StatusCode::OK)
+    }
+    async fn send(size: usize, mime: &str, second: bool) -> StatusCode {
+        let app = Router::new()
+            .route("/", post(receive))
+            .layer(DefaultBodyLimit::max(body_limit(60 * 1024 * 1024)));
+        let mut body=format!("--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.jpg\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
+        body.resize(body.len() + size, b'a');
+        if second {
+            body.extend_from_slice(
+                b"\r\n--x\r\nContent-Disposition: form-data; name=\"extra\"\r\n\r\nextra",
+            );
+        }
+        body.extend_from_slice(b"\r\n--x--\r\n");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(Body::from(body))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+    #[tokio::test]
+    async fn multipart_reader_uses_real_limits() {
+        assert_eq!(
+            send(10 * 1024 * 1024, "image/jpeg", false).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(15 * 1024 * 1024 + 1, "image/jpeg", false).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            send(50 * 1024 * 1024, "video/mp4", false).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(61 * 1024 * 1024, "video/mp4", false).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(send(1, "image/jpeg", true).await, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            send(1, "image/svg+xml", false).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

@@ -1,7 +1,6 @@
 use axum::{
-    body::Body,
     extract::{Path, State},
-    http::{header, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::Response,
     Json,
 };
@@ -25,7 +24,7 @@ pub fn is_allowed_key(key: &str) -> bool {
         && !key.contains('?')
         && !key.contains('#')
         && !key.contains('\\')
-        && !key.contains('\0')
+        && !key.chars().any(char::is_control)
         && key
             .split('/')
             .all(|segment| !segment.is_empty() && segment != ".")
@@ -33,37 +32,17 @@ pub fn is_allowed_key(key: &str) -> bool {
 
 /// `GET /cdn/*key` — read-only HTTPS origin for the Bunny Pull Zone.
 ///
-/// Reachable only with `X-CDN-Origin-Key` (middleware in `main.rs`). Bunny
-/// caches both public and private photos here; access control happens at the
-/// edge with short-lived signed URLs (T6/T11), never at this origin. This is
-/// the ONLY route of the gateway that can be reached from the Internet, and it
-/// is deny-by-default when `BUNNY_ORIGIN_KEY` is not configured.
+/// Disabled for all mutable media. The origin secret is still checked by
+/// middleware; it does not authorize end users. Purge API remains available.
 pub async fn handle_cdn_download(
     Path(key): Path<String>,
     State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    if !is_allowed_key(&key) {
-        tracing::warn!(key = %key, "Rejected CDN origin key");
-        return Err(StatusCode::NOT_FOUND);
-    }
-
-    let (data, content_type) = state.s3.get_object(&key).await.map_err(|e| {
-        tracing::warn!(key = %key, error = %e, "CDN origin fetch failed");
-        StatusCode::NOT_FOUND
-    })?;
-
-    let size = data.len() as u64;
-
-    Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, size)
-        // Bunny is the only authorised cache on this path. A short TTL bounds
-        // the residual revocation window (audit R7); the Pull Zone settings
-        // in T11 decide the final edge TTL.
-        .header(header::CACHE_CONTROL, "public, max-age=300")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(data))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    // Existing media has mutable ACLs; an origin secret cannot enforce a viewer's ACL.
+    let _ = (key, state, method, headers);
+    Err(StatusCode::FORBIDDEN)
 }
 
 /// `DELETE /internal/media/*key` — removes the object and its binding (T7).
@@ -80,9 +59,12 @@ pub async fn handle_internal_delete(
         tracing::error!(key = %key, error = %e, "Failed to delete object from S3");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    if let Err(e) = state.db.delete_upload(&key).await {
-        // Do not fail the deletion: the object is already gone.
-        tracing::error!(key = %key, error = %e, "Failed to delete upload binding");
+    state.db.delete_upload(&key).await.map_err(|e| {
+        tracing::error!(key = %key, error = %e, "Failed to delete upload binding; retry DELETE");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    if state.config.bunny_edge_auth_confirmed || state.config.bunny_api_key.is_some() {
+        purge_keys(&state, std::slice::from_ref(&key)).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -104,12 +86,6 @@ pub async fn handle_internal_purge(
     State(state): State<AppState>,
     Json(payload): Json<PurgeRequest>,
 ) -> Result<Json<PurgeResponse>, StatusCode> {
-    let api_key = state
-        .config
-        .bunny_api_key
-        .as_deref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-
     if payload.keys.is_empty() || payload.keys.len() > MAX_PURGE_KEYS {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -117,28 +93,47 @@ pub async fn handle_internal_purge(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let http = reqwest::Client::new();
-    for key in &payload.keys {
+    purge_keys(&state, &payload.keys).await?;
+    Ok(Json(PurgeResponse {
+        purged: payload.keys.len(),
+    }))
+}
+
+async fn purge_keys(state: &AppState, keys: &[String]) -> Result<(), StatusCode> {
+    let api_key = state
+        .config
+        .bunny_api_key
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if state.config.bunny_cdn_url.is_empty() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let http = HTTP.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client")
+    });
+    for key in keys {
         let url = state.s3.get_cdn_url(key);
         let response = http
             .post(BUNNY_PURGE_URL)
             .query(&[("url", url.as_str())])
             .header("AccessKey", api_key)
+            .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
             .map_err(|e| {
-                tracing::error!(key = %key, error = %e, "Bunny purge request failed");
+                tracing::error!(key=%key,error=%e,"Bunny purge request failed");
                 StatusCode::BAD_GATEWAY
             })?;
         if !response.status().is_success() {
-            tracing::error!(key = %key, status = %response.status(), "Bunny purge rejected");
+            tracing::error!(key=%key,status=%response.status(),"Bunny purge rejected");
             return Err(StatusCode::BAD_GATEWAY);
         }
     }
-
-    Ok(Json(PurgeResponse {
-        purged: payload.keys.len(),
-    }))
+    Ok(())
 }
 
 #[cfg(test)]

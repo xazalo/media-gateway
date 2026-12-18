@@ -1,0 +1,6 @@
+.env
+.env.*
+target
+.git
+*.zip
+*.log

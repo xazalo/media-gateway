@@ -47,11 +47,8 @@ impl S3Client {
         })
     }
 
-    // Generate object key: uploads/{timestamp}/{uuid}-{filename}
-    pub fn generate_key(&self, filename: &str) -> String {
-        let timestamp = jiff::Timestamp::now().as_second();
-        let uuid = Uuid::new_v4();
-        format!("uploads/{}/{}-{}", timestamp, uuid, filename)
+    pub fn generate_key(&self, mime: &str) -> Option<String> {
+        generate_key(mime)
     }
 
     // Upload file to S3
@@ -82,30 +79,37 @@ impl S3Client {
         Ok(())
     }
 
-    // Get object from S3
-    pub async fn get_object(&self, key: &str) -> Result<(Bytes, String)> {
-        let result = self
-            .client
+    // Return the SDK stream without collecting the entire object.
+    pub async fn get_object(
+        &self,
+        key: &str,
+        range: Option<&str>,
+    ) -> Result<aws_sdk_s3::operation::get_object::GetObjectOutput, axum::http::StatusCode> {
+        use axum::http::StatusCode;
+        self.client
             .get_object()
             .bucket(&self.bucket)
             .key(key)
+            .set_range(range.map(str::to_owned))
             .send()
             .await
-            .context("Failed to get object from S3")?;
+            .map_err(|e| {
+                tracing::warn!(key = %key, error = %e, "S3 GET failed");
+                match e.raw_response().map(|r| r.status().as_u16()) {
+                    Some(404) => StatusCode::NOT_FOUND,
+                    Some(416) => StatusCode::RANGE_NOT_SATISFIABLE,
+                    _ => StatusCode::BAD_GATEWAY,
+                }
+            })
+    }
 
-        let content_type = result
-            .content_type()
-            .unwrap_or("application/octet-stream")
-            .to_string();
-
-        let data = result
-            .body
-            .collect()
-            .await
-            .context("Failed to read object body")?
-            .into_bytes();
-
-        Ok((data, content_type))
+    pub async fn ping(&self) -> Result<()> {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await?;
+        Ok(())
     }
 
     // Delete object from S3
@@ -137,7 +141,10 @@ impl S3Client {
             .await
         {
             Ok(out) => {
-                let size = out.content_length().unwrap_or(0).max(0) as u64;
+                let size = out
+                    .content_length()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .context("Missing or invalid S3 Content-Length")?;
                 let content_type = out
                     .content_type()
                     .unwrap_or("application/octet-stream")
@@ -145,17 +152,29 @@ impl S3Client {
                 Ok(Some((size, content_type)))
             }
             Err(e) => {
-                // The SDK has no typed NotFound variant for head_object; treat
-                // any HEAD failure as "not present" (same behaviour as `exists`).
-                tracing::debug!(key = %key, error = %e, "HEAD object failed");
-                Ok(None)
+                if e.raw_response().map(|r| r.status().as_u16()) == Some(404) {
+                    Ok(None)
+                } else {
+                    Err(anyhow::anyhow!("S3 HEAD failed: {e}"))
+                }
             }
         }
     }
 
     // Generate Bunny CDN URL for a given key
     pub fn get_cdn_url(&self, key: &str) -> String {
-        format!("{}/{}", self.bunny_cdn_url, key)
+        let Ok(mut url) = reqwest::Url::parse(&self.bunny_cdn_url) else {
+            return String::new();
+        };
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop_if_empty();
+            for segment in key.split('/') {
+                segments.push(segment);
+            }
+        } else {
+            return String::new();
+        }
+        url.to_string()
     }
 
     // Note: CDN URL signing is not implemented yet (T6, backend side).
@@ -169,4 +188,26 @@ pub struct MediaInfo {
     pub size: u64,
     pub content_type: String,
     pub cdn_url: String,
+}
+
+/// The original filename is metadata, never part of newly generated object keys.
+pub fn generate_key(mime: &str) -> Option<String> {
+    let extension = match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "video/x-m4v" => "m4v",
+        "video/ogg" => "ogv",
+        _ => return None,
+    };
+    Some(format!(
+        "uploads/{}/{}.{}",
+        jiff::Timestamp::now().as_second(),
+        Uuid::new_v4(),
+        extension
+    ))
 }

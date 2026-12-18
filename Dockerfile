@@ -9,23 +9,25 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 # Calienta el registro de deps: el crate declara [lib] + [[bin]], hay que
 # crear ambos stubs o cargo falla al resolver el target 'media_gateway'.
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs && cargo build --release && rm -rf src
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && echo '' > src/lib.rs && cargo build --locked --release && rm -rf src
 
 COPY sql/ sql/
 COPY src/ src/
 # touch de TODOS los .rs: el paso de calentamiento compiló un lib stub vacío;
 # si solo se toca main.rs, cargo reutiliza ese lib viejo (los ficheros reales
 # traen mtimes anteriores al build de la imagen) y el bin no resuelve los mods.
-RUN find src -name '*.rs' -exec touch {} + && cargo build --release
+RUN find src -name '*.rs' -exec touch {} + && cargo build --locked --release
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y ca-certificates libssl3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y ca-certificates libssl3 curl && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/target/release/media-gateway /usr/local/bin/media-gateway
 COPY --from=builder /app/sql /app/sql
 
+RUN groupadd --system gateway && useradd --system --gid gateway --no-create-home gateway
 WORKDIR /app
+USER gateway
 
 ENV HOST=0.0.0.0
 ENV PORT=3004

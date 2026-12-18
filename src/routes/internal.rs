@@ -1,7 +1,6 @@
 use axum::{
-    body::Body,
     extract::{Path, State},
-    http::{header, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::Response,
     Json,
 };
@@ -29,6 +28,9 @@ pub async fn handle_upload_owner(
     Path(key): Path<String>,
     State(state): State<AppState>,
 ) -> Result<Json<UploadOwnerResponse>, StatusCode> {
+    if !super::cdn::is_allowed_key(&key) {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let owner = state.db.upload_owner(&key).await.map_err(|e| {
         tracing::error!(key = %key, error = %e, "Failed to look up upload owner");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -41,28 +43,10 @@ pub async fn handle_upload_owner(
 pub async fn handle_internal_download(
     Path(key): Path<String>,
     State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let (data, content_type) = state.s3.get_object(&key).await.map_err(|e| {
-        tracing::error!(key = %key, error = %e, "Failed to get object from S3");
-        StatusCode::NOT_FOUND
-    })?;
-
-    let size = data.len() as u64;
-
-    // Service-to-service channel: the backend proxy sets Cache-Control based on
-    // the real visibility, so no intermediary should cache this body.
-    let response = Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, size)
-        .header(header::CACHE_CONTROL, "private, no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(data))
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to build response");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    Ok(response)
+    super::download::serve(&state, &key, &method, &headers, false).await
 }
 
 #[cfg(test)]

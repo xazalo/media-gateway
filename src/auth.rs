@@ -42,6 +42,10 @@ impl AuthUser {
 pub enum AuthError {
     MissingToken,
     InvalidToken,
+    /// The backend authenticated the user but denied the upload (e.g. the
+    /// email is not verified). Kept apart from `InvalidToken` so callers can
+    /// tell "bad credentials" (401) from "account not allowed" (403).
+    Forbidden,
     TokenExpired,
     RateLimited,
     Unavailable,
@@ -56,6 +60,9 @@ impl IntoResponse for AuthError {
             }
             AuthError::InvalidToken => {
                 (StatusCode::UNAUTHORIZED, "invalid authentication token").into_response()
+            }
+            AuthError::Forbidden => {
+                (StatusCode::FORBIDDEN, "email verification required").into_response()
             }
             AuthError::RateLimited => StatusCode::TOO_MANY_REQUESTS.into_response(),
             AuthError::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED.into_response(),
@@ -113,7 +120,10 @@ pub async fn auth_required(
         .map_err(|_| AuthError::Unavailable)?;
     match response.status() {
         StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(AuthError::InvalidToken),
+        // Fail closed on every denial; 401 (bad/revoked token) and 403
+        // (backend policy, e.g. unverified email) are distinct outcomes.
+        StatusCode::UNAUTHORIZED => return Err(AuthError::InvalidToken),
+        StatusCode::FORBIDDEN => return Err(AuthError::Forbidden),
         StatusCode::PRECONDITION_REQUIRED => return Err(AuthError::PreconditionRequired),
         StatusCode::TOO_MANY_REQUESTS => return Err(AuthError::RateLimited),
         _ => return Err(AuthError::Unavailable),

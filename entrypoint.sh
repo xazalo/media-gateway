@@ -8,10 +8,23 @@ set -e
 missing=0
 
 check_var() {
-    if [ -z "${1:-}" ]; then
-        echo "❌ ERROR: $2 is required but not set or empty" >&2
+    value="${1:-}"
+    name="$2"
+    
+    if [ -z "$value" ]; then
+        echo "❌ ERROR: $name is required but not set or empty" >&2
         missing=1
+        return
     fi
+    
+    # Detectar referencias de Vault sin resolver
+    case "$value" in
+        *\$\{vault:*|*\$\{\{vault:*)
+            echo "❌ ERROR: $name contains unresolved Vault reference: $value" >&2
+            echo "   Dokploy no resolvió la referencia. Verifica la configuración del Vault." >&2
+            missing=1
+            ;;
+    esac
 }
 
 # Variables críticas de red y configuración base

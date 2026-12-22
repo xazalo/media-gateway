@@ -24,6 +24,8 @@ RUN apt-get update && apt-get install -y ca-certificates libssl3 curl && rm -rf 
 
 COPY --from=builder /app/target/release/media-gateway /usr/local/bin/media-gateway
 COPY --from=builder /app/sql /app/sql
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 RUN groupadd --system gateway && useradd --system --gid gateway --no-create-home gateway
 WORKDIR /app
@@ -35,4 +37,5 @@ ENV RUST_LOG=info
 
 EXPOSE 3004
 
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["media-gateway"]

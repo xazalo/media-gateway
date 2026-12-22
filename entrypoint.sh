@@ -1,0 +1,59 @@
+#!/bin/sh
+set -e
+
+# Validación de variables obligatorias antes de arrancar el servicio.
+# Esto asegura que el contenedor falle ANTES de ejecutarse si falta algo crítico,
+# no después de arrancar y mostrar errores en los logs.
+
+missing=0
+
+check_var() {
+    if [ -z "${1:-}" ]; then
+        echo "❌ ERROR: $2 is required but not set or empty" >&2
+        missing=1
+    fi
+}
+
+# Variables críticas de red y configuración base
+check_var "$HOST" "HOST"
+check_var "$PORT" "PORT"
+check_var "$RUST_LOG" "RUST_LOG"
+
+# Variables de datos (obligatorias)
+check_var "$DATABASE_URL" "DATABASE_URL"
+check_var "$REDIS_URL" "REDIS_URL"
+check_var "$JWT_SECRET" "JWT_SECRET"
+check_var "$MEDIA_GATEWAY_API_KEY" "MEDIA_GATEWAY_API_KEY"
+check_var "$BACKEND_INTERNAL_URL" "BACKEND_INTERNAL_URL"
+
+# Hetzner Object Storage (obligatorias)
+check_var "$S3_ENDPOINT" "S3_ENDPOINT"
+check_var "$S3_BUCKET" "S3_BUCKET"
+check_var "$S3_REGION" "S3_REGION"
+check_var "$S3_ACCESS_KEY" "S3_ACCESS_KEY"
+check_var "$S3_SECRET_KEY" "S3_SECRET_KEY"
+
+# Límites de tráfico (obligatorios, aunque tengan defaults en docker-compose)
+check_var "$TRAFFIC_MAX_DAILY_BYTES" "TRAFFIC_MAX_DAILY_BYTES"
+check_var "$TRAFFIC_MAX_MONTHLY_BYTES" "TRAFFIC_MAX_MONTHLY_BYTES"
+check_var "$TRAFFIC_MAX_DAILY_DOWNLOADS" "TRAFFIC_MAX_DAILY_DOWNLOADS"
+check_var "$TRAFFIC_MAX_USER_DAILY_BYTES" "TRAFFIC_MAX_USER_DAILY_BYTES"
+check_var "$TRAFFIC_MAX_USER_DAILY_DOWNLOADS" "TRAFFIC_MAX_USER_DAILY_DOWNLOADS"
+check_var "$TRAFFIC_MAX_REQUESTS_PER_HOUR" "TRAFFIC_MAX_REQUESTS_PER_HOUR"
+
+# Video processing (obligatorio aunque esté desactivado)
+check_var "$VIDEO_PROCESSING_ENABLED" "VIDEO_PROCESSING_ENABLED"
+check_var "$VIDEO_MAX_UPLOAD_SIZE" "VIDEO_MAX_UPLOAD_SIZE"
+check_var "$VIDEO_QUALITIES" "VIDEO_QUALITIES"
+
+if [ "$missing" -eq 1 ]; then
+    echo "" >&2
+    echo "═══════════════════════════════════════════════════════════" >&2
+    echo "FATAL: Missing required environment variables." >&2
+    echo "El contenedor no puede arrancar sin estas variables." >&2
+    echo "═══════════════════════════════════════════════════════════" >&2
+    exit 1
+fi
+
+# Si todo está bien, ejecutar el binario
+exec "$@"

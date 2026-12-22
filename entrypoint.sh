@@ -33,7 +33,7 @@ check_var "$S3_REGION" "S3_REGION"
 check_var "$S3_ACCESS_KEY" "S3_ACCESS_KEY"
 check_var "$S3_SECRET_KEY" "S3_SECRET_KEY"
 
-# Límites de tráfico (obligatorios, aunque tengan defaults en docker-compose)
+# Límites de tráfico (tienen defaults en docker-compose, pero validamos por seguridad)
 check_var "$TRAFFIC_MAX_DAILY_BYTES" "TRAFFIC_MAX_DAILY_BYTES"
 check_var "$TRAFFIC_MAX_MONTHLY_BYTES" "TRAFFIC_MAX_MONTHLY_BYTES"
 check_var "$TRAFFIC_MAX_DAILY_DOWNLOADS" "TRAFFIC_MAX_DAILY_DOWNLOADS"
@@ -41,10 +41,17 @@ check_var "$TRAFFIC_MAX_USER_DAILY_BYTES" "TRAFFIC_MAX_USER_DAILY_BYTES"
 check_var "$TRAFFIC_MAX_USER_DAILY_DOWNLOADS" "TRAFFIC_MAX_USER_DAILY_DOWNLOADS"
 check_var "$TRAFFIC_MAX_REQUESTS_PER_HOUR" "TRAFFIC_MAX_REQUESTS_PER_HOUR"
 
-# Video processing (obligatorio aunque esté desactivado)
+# Video processing (tiene defaults en docker-compose, pero validamos por seguridad)
 check_var "$VIDEO_PROCESSING_ENABLED" "VIDEO_PROCESSING_ENABLED"
 check_var "$VIDEO_MAX_UPLOAD_SIZE" "VIDEO_MAX_UPLOAD_SIZE"
 check_var "$VIDEO_QUALITIES" "VIDEO_QUALITIES"
+
+# Variables OPCIONALES - NO se validan aquí:
+# - BUNNY_CDN_URL (opcional, vacío = no CDN)
+# - BUNNY_EDGE_AUTH_CONFIRMED (opcional, default false)
+# - TRUSTED_PROXY_IPS (opcional, vacío = IP del socket)
+# - BUNNY_ORIGIN_KEY (opcional, vacío = origen CDN desactivado)
+# - BUNNY_API_KEY (opcional, vacío = purga desactivada)
 
 if [ "$missing" -eq 1 ]; then
     echo "" >&2

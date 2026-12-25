@@ -14,17 +14,7 @@ check_var() {
     if [ -z "$value" ]; then
         echo "❌ ERROR: $name is required but not set or empty" >&2
         missing=1
-        return
     fi
-    
-    # Detectar referencias de Vault sin resolver
-    case "$value" in
-        *\$\{vault:*|*\$\{\{vault:*)
-            echo "❌ ERROR: $name contains unresolved Vault reference: $value" >&2
-            echo "   Dokploy no resolvió la referencia. Verifica la configuración del Vault." >&2
-            missing=1
-            ;;
-    esac
 }
 
 # Variables críticas de red y configuración base
@@ -66,11 +56,19 @@ check_var "$VIDEO_QUALITIES" "VIDEO_QUALITIES"
 # - BUNNY_ORIGIN_KEY (opcional, vacío = origen CDN desactivado)
 # - BUNNY_API_KEY (opcional, vacío = purga desactivada)
 
+# Referencias de OpenBao que Dokploy no resolvió, en cualquier variable (también
+# las opcionales). Solo se muestra el nombre: el valor puede llevar secretos.
+for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*${\{1,2\}vault.*/\1/p'); do
+    echo "❌ ERROR: $name contains an unresolved OpenBao reference" >&2
+    echo "   Dokploy no la resolvió: comprueba que existe en OpenBao y el nombre del proveedor." >&2
+    missing=1
+done
+
 if [ "$missing" -eq 1 ]; then
     echo "" >&2
     echo "═══════════════════════════════════════════════════════════" >&2
-    echo "FATAL: Missing required environment variables." >&2
-    echo "El contenedor no puede arrancar sin estas variables." >&2
+    echo "FATAL: Missing or invalid environment variables." >&2
+    echo "El contenedor no puede arrancar hasta corregirlas." >&2
     echo "═══════════════════════════════════════════════════════════" >&2
     exit 1
 fi

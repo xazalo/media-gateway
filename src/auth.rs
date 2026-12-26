@@ -107,14 +107,15 @@ pub async fn auth_required(
     struct Validated {
         user_id: Uuid,
     }
-    let response = backend_http()
+    let request = backend_http()
         .post(format!(
             "{}/internal/auth/validate-upload",
             state.config.backend_internal_url
         ))
         .header("X-API-Key", &state.config.media_gateway_api_key)
         .bearer_auth(token)
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(10));
+    let response = with_request_id(request, req.headers())
         .send()
         .await
         .map_err(|_| AuthError::Unavailable)?;
@@ -136,6 +137,17 @@ pub async fn auth_required(
         id: validated.user_id,
     });
     Ok(next.run(req).await)
+}
+
+/// Carries the `x-request-id`, so both services log the upload under one id.
+fn with_request_id(
+    request: reqwest::RequestBuilder,
+    headers: &http::HeaderMap,
+) -> reqwest::RequestBuilder {
+    match headers.get(crate::request_id::HEADER) {
+        Some(id) => request.header(crate::request_id::HEADER, id),
+        None => request,
+    }
 }
 
 pub(crate) fn backend_http() -> &'static reqwest::Client {
@@ -250,8 +262,21 @@ pub async fn cdn_origin_key_auth(
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, origin_key_matches};
+    use super::{constant_time_eq, origin_key_matches, with_request_id};
     use axum::http::{HeaderMap, StatusCode};
+
+    #[test]
+    fn upload_validation_carries_the_request_id() {
+        let mut headers = HeaderMap::new();
+        let build = |headers: &HeaderMap| {
+            with_request_id(super::backend_http().post("http://backend/x"), headers)
+                .build()
+                .unwrap()
+        };
+        assert!(!build(&headers).headers().contains_key("x-request-id"));
+        headers.insert("x-request-id", "trace-1".parse().unwrap());
+        assert_eq!(build(&headers).headers()["x-request-id"], "trace-1");
+    }
 
     #[test]
     fn api_key_comparison_is_exact() {

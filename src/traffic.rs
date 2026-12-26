@@ -1,6 +1,7 @@
 use crate::{config::TrafficLimits, db::Database, redis::today_utc};
 use anyhow::Result;
 use axum::http::StatusCode;
+use jiff::{civil::Date, ToSpan};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,29 @@ impl TrafficTracker {
         })
     }
 }
+/// Days of per-user counters kept, in case a quota complaint has to be checked.
+const USER_TRAFFIC_RETENTION_DAYS: i64 = 30;
+
+fn retention_cutoff(today: Date) -> Date {
+    today.saturating_sub(USER_TRAFFIC_RETENTION_DAYS.days())
+}
+
+/// Deletes old per-user counters at startup and then once a day.
+pub fn spawn_cleanup(db: Database) {
+    tokio::spawn(async move {
+        loop {
+            match db
+                .delete_user_traffic_before(retention_cutoff(today_utc()))
+                .await
+            {
+                Ok(rows) => tracing::info!(rows, "old user traffic counters deleted"),
+                Err(error) => tracing::warn!(%error, "user traffic cleanup failed"),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TrafficStats {
     pub daily: crate::db::DailyStats,
@@ -116,6 +140,11 @@ mod tests {
         ] {
             assert_eq!(action.refusal(), expected);
         }
+    }
+    #[test]
+    fn cleanup_keeps_the_last_thirty_days() {
+        use jiff::civil::date;
+        assert_eq!(retention_cutoff(date(2027, 1, 15)), date(2026, 12, 16));
     }
     #[test]
     fn thresholds() {

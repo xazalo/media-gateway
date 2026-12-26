@@ -53,6 +53,14 @@ async fn concurrent_reservations_cannot_overspend_and_reset_is_consistent() {
         tracker.reserve(Some(one), 20).await.unwrap(),
         LimitAction::Allow
     );
+
+    // Cleanup removes the rows before the date and only those.
+    let today = jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date();
+    let removed = |date| db.delete_user_traffic_before(date);
+    assert_eq!(removed(today).await.unwrap(), 0);
+    assert!(removed(today.tomorrow().unwrap()).await.unwrap() > 0);
     db.reset_all_counters().await.unwrap();
 }
 

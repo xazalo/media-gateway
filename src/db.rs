@@ -218,6 +218,16 @@ impl Database {
         Ok(())
     }
 
+    /// Quotas only read today's row, and visitor ids change every day, so old
+    /// rows would pile up forever.
+    pub async fn delete_user_traffic_before(&self, date: Date) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM traffic_user_daily WHERE date < $1")
+            .bind(PgDate::from(date))
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
     // Reset counters (for testing)
     pub async fn reset_all_counters(&self) -> Result<()> {
         let mut tx = self.pool.begin().await?;

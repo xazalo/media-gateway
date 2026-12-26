@@ -13,7 +13,7 @@
 #   del default.
 # Bunny es opcional; activar solo después de comprobar autenticación en el edge.
 #
-# Migraciones: aplica sql/001_traffic_tracking.sql al arrancar (raw_sql en
+# Migraciones: aplica todas las de sql/ al arrancar (raw_sql en
 # src/db.rs — antes el servicio no arrancaba). DB dedicada `postgres-media`
 # (base media_gateway) y Redis compartido, en `dokploy-network` → ver
 # ../microservices/README.md del monorepo.
@@ -31,10 +31,13 @@ services:
       context: .
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 1g # caben 6 subidas de 60 MiB a la vez (MAX_UPLOADS en upload.rs)
+    stop_grace_period: 60s # deja terminar las subidas en curso
     environment:
       HOST: "0.0.0.0"
       PORT: "3004"
       RUST_LOG: ${RUST_LOG:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json} # json = una línea JSON por evento
       # --- Datos (red dokploy-network): base DEDICADA + Redis compartido ---
       DATABASE_URL: postgres://clubify:${POSTGRES_PASSWORD:?Pon POSTGRES_PASSWORD en .env}@postgres-media:5432/media_gateway
       REDIS_URL: redis://redis:6379

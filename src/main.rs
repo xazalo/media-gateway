@@ -58,6 +58,7 @@ async fn main() -> Result<()> {
     };
 
     media_gateway::reconciliation::spawn(state.clone());
+    media_gateway::traffic::spawn_cleanup(state.db.clone());
 
     let upload_router = Router::new()
         .route("/media/upload", post(routes::upload::handle_upload))

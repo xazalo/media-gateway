@@ -11,6 +11,7 @@ name = "media-gateway"
 path = "src/main.rs"
 
 [dependencies]
+ipnet = "2"
 # Web framework
 axum = { version = "0.7", features = ["multipart", "macros"] }
 tokio = { version = "1.0", features = ["full"] }

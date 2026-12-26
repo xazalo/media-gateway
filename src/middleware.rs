@@ -87,11 +87,16 @@ pub(crate) fn should_bypass_rate_limit(
 #[derive(Debug, Clone)]
 pub struct ClientIp(pub String);
 
-fn extract_client_ip(req: &Request, trusted: &[std::net::IpAddr]) -> Option<String> {
-    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>()?.0.ip();
+fn extract_client_ip(req: &Request, trusted: &[ipnet::IpNet]) -> Option<String> {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()?
+        .0
+        .ip()
+        .to_canonical();
     // Only explicitly trusted immediate proxies may set X-Real-IP. They MUST
     // overwrite it, not forward arbitrary client input. X-Forwarded-For ignored.
-    if trusted.contains(&peer) {
+    if trusted.iter().any(|net| net.contains(&peer)) {
         if let Some(ip) = req
             .headers()
             .get("x-real-ip")
@@ -121,7 +126,11 @@ mod tests {
             .insert(axum::extract::ConnectInfo(peer));
         assert_eq!(extract_client_ip(&req, &[]).as_deref(), Some("192.0.2.10"));
         assert_eq!(
-            extract_client_ip(&req, &[peer.ip()]).as_deref(),
+            extract_client_ip(&req, &["10.0.0.0/8".parse().unwrap()]).as_deref(),
+            Some("192.0.2.10")
+        );
+        assert_eq!(
+            extract_client_ip(&req, &["192.0.2.0/24".parse().unwrap()]).as_deref(),
             Some("203.0.113.8")
         );
     }

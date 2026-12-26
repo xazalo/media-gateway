@@ -12,7 +12,8 @@ pub struct Config {
     pub s3: S3Config,
     pub bunny_cdn_url: String,
     pub bunny_edge_auth_confirmed: bool,
-    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
+    /// Redes o IPs cuyo `X-Real-IP` se cree.
+    pub trusted_proxy_ips: Vec<ipnet::IpNet>,
     /// Shared secret Bunny sends in `X-CDN-Origin-Key` on every origin pull.
     /// `None` ⇒ the `/cdn/*` origin is disabled (fail-closed), see T8/T11.
     pub bunny_origin_key: Option<String>,
@@ -109,7 +110,10 @@ impl Config {
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::parse::<std::net::IpAddr>)
+            .map(|raw| match raw.parse::<std::net::IpAddr>() {
+                Ok(ip) => Ok(ip.into()),
+                Err(_) => raw.parse::<ipnet::IpNet>(),
+            })
             .collect::<std::result::Result<Vec<_>, _>>()
             .context("Invalid TRUSTED_PROXY_IPS")?;
 

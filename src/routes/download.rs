@@ -72,20 +72,24 @@ pub(crate) async fn serve(
         return Err(StatusCode::NOT_FOUND);
     }
     // Only handlers protected by X-API-Key may attribute a request to a user.
-    let user = if cdn {
-        None
-    } else {
+    let id_from = |name: &str| {
+        if cdn {
+            return Ok(None);
+        }
         headers
-            .get("X-Media-User-Id")
+            .get(name)
             .map(|v| {
                 v.to_str()
                     .ok()
                     .and_then(|s| Uuid::parse_str(s).ok())
                     .ok_or(StatusCode::BAD_REQUEST)
             })
-            .transpose()?
+            .transpose()
     };
-    if let Some(user_id) = user {
+    let user = id_from("X-Media-User-Id")?;
+    // Someone without an account, as a daily id the backend derives from the IP.
+    let visitor = id_from("X-Media-Visitor-Id")?;
+    if let Some(user_id) = user.or(visitor) {
         match tokio::time::timeout(
             Duration::from_secs(3),
             state.redis.check_hourly_rate_limit(
@@ -149,7 +153,13 @@ pub(crate) async fn serve(
     };
     let length = range.map_or(size, |(a, b)| b - a + 1);
     let tracker = TrafficTracker::new(state.db.clone(), state.config.traffic.clone());
-    let action = tokio::time::timeout(Duration::from_secs(10), tracker.reserve(user, length))
+    let reservation = async {
+        match (user, visitor) {
+            (None, Some(visitor)) => tracker.reserve_visitor(visitor, length).await,
+            _ => tracker.reserve(user, length).await,
+        }
+    };
+    let action = tokio::time::timeout(Duration::from_secs(10), reservation)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|e| {

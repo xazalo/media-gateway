@@ -5,6 +5,7 @@ pub mod media_sanitize;
 pub mod middleware;
 pub mod reconciliation;
 pub mod redis;
+pub mod request_id;
 pub mod routes;
 pub mod storage;
 pub mod traffic;

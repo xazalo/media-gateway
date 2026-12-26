@@ -12,20 +12,13 @@ use media_gateway::{
     storage::S3Client, AppState,
 };
 use std::net::SocketAddr;
-use tower_http::trace::TraceLayer;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenv().ok();
 
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "media_gateway=info,tower_http=debug".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    init_tracing();
 
     tracing::info!("Starting media-gateway service");
 
@@ -154,7 +147,7 @@ async fn main() -> Result<()> {
             state.clone(),
             mw::rate_limit,
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(media_gateway::request_id::middleware))
         .with_state(state);
 
     let addr: SocketAddr = format!("{}:{}", host, port)
@@ -171,9 +164,44 @@ async fn main() -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    // Deja terminar las subidas en curso. Quien pone el tope es el
+    // `stop_grace_period` del compose.
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
 
     Ok(())
+}
+
+/// `LOG_FORMAT=json`: un objeto JSON por línea, para filtrar por campos en Loki.
+fn init_tracing() {
+    let builder = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    if std::env::var("LOG_FORMAT").is_ok_and(|format| format == "json") {
+        builder.json().init();
+    } else {
+        builder.init();
+    }
+}
+
+/// Se resuelve con Ctrl+C o SIGTERM (lo que envía Docker al parar).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("shutdown signal received, draining connections");
 }
 
 async fn health_check() -> &'static str {

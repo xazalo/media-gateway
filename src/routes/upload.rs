@@ -11,7 +11,14 @@ use crate::media_sanitize;
 use crate::AppState;
 
 pub const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
-static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Cada subida está entera en memoria: hasta unas dos veces su tamaño mientras
+/// se lee. Con vídeos de 60 MB, 6 a la vez son unos 720 MB en el peor caso; si
+/// se sube, subir también `mem_limit` en el compose.
+const MAX_UPLOADS: usize = 6;
+static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_UPLOADS);
+/// Lo que espera una subida a que se libere una plaza antes del 503. Mientras,
+/// su cuerpo no se lee, así que no ocupa memoria.
+const UPLOAD_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn body_limit(video_max: u64) -> usize {
     (video_max.max(MAX_IMAGE_BYTES) + 1024 * 1024) as usize
@@ -57,9 +64,7 @@ pub async fn handle_upload(
     auth_user: AuthUser,
     multipart: Multipart,
 ) -> Result<Json<UploadResponse>, StatusCode> {
-    let _permit = UPLOAD_SLOTS
-        .try_acquire()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let _permit = wait_for_slot(&UPLOAD_SLOTS, UPLOAD_QUEUE_WAIT).await?;
     let (data, content_type, filename, is_image, max_size) =
         read_upload(multipart, state.config.video.max_upload_size).await?;
 
@@ -133,6 +138,19 @@ pub async fn handle_upload(
         filename,
         media_id: None, // Will be set by backend
     }))
+}
+
+async fn wait_for_slot(
+    slots: &tokio::sync::Semaphore,
+    wait: std::time::Duration,
+) -> Result<tokio::sync::SemaphorePermit<'_>, StatusCode> {
+    match tokio::time::timeout(wait, slots.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => {
+            tracing::warn!("upload capacity reached");
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
 }
 
 /// Shared multipart reader; does not need S3/DB/Redis (also used by HTTP tests).
@@ -228,6 +246,24 @@ mod tests {
             .unwrap();
         app.oneshot(req).await.unwrap().status()
     }
+    #[tokio::test]
+    async fn uploads_wait_for_a_slot_and_give_up_after_the_limit() {
+        use std::time::Duration;
+        let slots = tokio::sync::Semaphore::new(1);
+        let busy = wait_for_slot(&slots, Duration::ZERO).await.unwrap();
+        assert_eq!(
+            wait_for_slot(&slots, Duration::from_millis(20))
+                .await
+                .unwrap_err(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (queued, ()) = tokio::join!(wait_for_slot(&slots, Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(busy);
+        });
+        assert!(queued.is_ok());
+    }
+
     #[tokio::test]
     async fn multipart_reader_uses_real_limits() {
         assert_eq!(

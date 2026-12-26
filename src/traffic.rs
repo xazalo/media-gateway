@@ -31,6 +31,14 @@ pub fn decide_action(usage: [(u64, u64); 3]) -> LimitAction {
     }
 }
 
+fn visitor_limits(limits: &TrafficLimits) -> TrafficLimits {
+    TrafficLimits {
+        max_user_daily_bytes: limits.max_user_daily_bytes / 5,
+        max_user_daily_downloads: limits.max_user_daily_downloads / 5,
+        ..limits.clone()
+    }
+}
+
 #[derive(Clone)]
 pub struct TrafficTracker {
     db: Database,
@@ -44,6 +52,13 @@ impl TrafficTracker {
     /// are conservative: interrupted/failed transfers are not refunded.
     pub async fn reserve(&self, user: Option<Uuid>, bytes: u64) -> Result<LimitAction> {
         self.db.reserve_traffic(&self.limits, user, bytes).await
+    }
+    /// Same, for someone without an account: a fifth of a user's daily quota, so
+    /// that nobody can spend everyone's allowance without signing up.
+    pub async fn reserve_visitor(&self, visitor: Uuid, bytes: u64) -> Result<LimitAction> {
+        self.db
+            .reserve_traffic(&visitor_limits(&self.limits), Some(visitor), bytes)
+            .await
     }
     pub async fn get_stats(&self) -> Result<TrafficStats> {
         let today = today_utc();

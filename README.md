@@ -67,7 +67,7 @@ DELETE con CDN configurada intenta purgar automáticamente; si falla, devuelve e
 
 ## Sanitización
 
-JPEG: recorrido de scans y EOI, elimina APP/COM no necesarios, conserva orientación mínima y perfiles ICC reconocidos; PNG: CRC, dimensiones, chunks conocidos, orientación mínima y eliminación de texto/EXIF; WebP: tamaño RIFF, VP8X, orientación mínima, frames; GIF: conserva control de animación y loop estándar, elimina comentarios y extensiones no necesarias. Dimensiones máximas 16384 por lado y 40 millones de píxeles, límite de 1000 frames GIF/WebP. Se descartan bytes tras EOI/IEND/trailer GIF; WebP exige longitud RIFF exacta.
+JPEG: recorrido de scans y EOI, elimina APP/COM no necesarios, conserva orientación mínima y perfiles ICC reconocidos; PNG: CRC, dimensiones, chunks conocidos, orientación mínima y eliminación de texto/EXIF; WebP: tamaño RIFF, VP8X, orientación mínima, frames; GIF: conserva control de animación y loop estándar, elimina comentarios y extensiones no necesarias, y añade el trailer si falta. Dimensiones máximas 16384 por lado y 40 millones de píxeles, límite de 1000 frames GIF/WebP. Se descartan bytes tras EOI/IEND/trailer GIF; WebP exige longitud RIFF exacta.
 
 **No es un decodificador completo ni garantiza ausencia absoluta de información oculta** (ICC, píxeles, streams comprimidos, etc.). No valida todos los códecs ni elimina metadatos de vídeo; los vídeos se comprueban por firma únicamente. Para privacidad estricta o formatos no confiables debe añadirse un pipeline aislado de decodificación/remux/transcodificación y pruebas. Los objetos ya almacenados no se modifican.
 

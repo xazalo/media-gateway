@@ -18,7 +18,14 @@ fn real_images_survive_structural_sanitization() {
         if mime == "image/gif" {
             assert!(clean.windows(11).any(|w| w == b"NETSCAPE2.0"));
         }
-        assert!(strip_image_metadata(mime, &data[..data.len() - 1]).is_none());
+        // A GIF only loses its trailer, which is restored; the rest are cut.
+        let cut = strip_image_metadata(mime, &data[..data.len() - 1]);
+        if mime == "image/gif" {
+            assert_eq!(cut.unwrap(), clean);
+            assert!(strip_image_metadata(mime, &data[..data.len() - 2]).is_none());
+        } else {
+            assert!(cut.is_none());
+        }
     }
 }
 

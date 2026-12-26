@@ -599,7 +599,13 @@ fn strip_gif(data: &[u8]) -> Option<Vec<u8>> {
             _ => return None,
         }
     }
-    None
+    // Muchos GIF reales acaban sin trailer y los navegadores los muestran. Si
+    // el último bloque está completo se añade; cortado a medias ya dio `None`.
+    if frames == 0 {
+        return None;
+    }
+    out.push(0x3B);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -788,6 +794,22 @@ mod tests {
         assert!(clean.windows(2).any(|w| w == [0x21, 0xF9]));
         assert!(clean.windows(11).any(|w| w == b"NETSCAPE2.0"));
         assert!(clean.ends_with(&[0x3B]));
+    }
+
+    #[test]
+    fn gif_without_trailer_gets_one_but_a_cut_frame_is_rejected() {
+        let mut data = b"GIF89a".to_vec();
+        data.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0]);
+        // Sin ningún fotograma no hay imagen que salvar.
+        assert!(strip_image_metadata("image/gif", &data).is_none());
+        data.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 1, 0, 0]);
+        let clean = strip_image_metadata("image/gif", &data).expect("valid gif");
+        assert_eq!(clean[..data.len()], data[..]);
+        assert_eq!(clean[data.len()..], [0x3B]);
+        for cut in 1..14 {
+            let short = &data[..data.len() - cut];
+            assert!(strip_image_metadata("image/gif", short).is_none(), "{cut}");
+        }
     }
 
     fn exif_app1_payload(data: &[u8]) -> Vec<u8> {

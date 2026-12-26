@@ -1,7 +1,6 @@
 use axum::{
     extract::{Multipart, State},
     http::StatusCode,
-    response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -167,6 +166,15 @@ async fn wait_for_slot(
     }
 }
 
+/// axum da 500 si la conexión se corta a mitad, pero es el cliente quien se ha
+/// ido (cerró la página o canceló), no un fallo del servidor.
+fn read_error(error: axum::extract::multipart::MultipartError) -> StatusCode {
+    match error.status() {
+        StatusCode::INTERNAL_SERVER_ERROR => StatusCode::BAD_REQUEST,
+        status => status,
+    }
+}
+
 /// Shared multipart reader; does not need S3/DB/Redis (also used by HTTP tests).
 async fn read_upload(
     mut multipart: Multipart,
@@ -183,7 +191,7 @@ async fn read_upload(
     let mut field = tokio::time::timeout_at(deadline(0), multipart.next_field())
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|e| e.into_response().status())?
+        .map_err(read_error)?
         .ok_or(StatusCode::BAD_REQUEST)?;
 
     let content_type = field
@@ -212,7 +220,7 @@ async fn read_upload(
     while let Some(chunk) = tokio::time::timeout_at(deadline(data.len()), field.chunk())
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|e| e.into_response().status())?
+        .map_err(read_error)?
     {
         if (data.len() as u64).saturating_add(chunk.len() as u64) > max_size {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -223,7 +231,7 @@ async fn read_upload(
     if tokio::time::timeout_at(deadline(data.len()), multipart.next_field())
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|e| e.into_response().status())?
+        .map_err(read_error)?
         .is_some()
         || data.is_empty()
     {
@@ -310,6 +318,22 @@ mod tests {
         assert!(started.elapsed().as_secs() <= 21);
         // Lenta pero viva: 40 KiB/s durante 45 s.
         assert_eq!(send_slowly(40 * 1024, 45 * 40 * 1024).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_is_not_a_server_error() {
+        let app = Router::new().route("/", post(receive));
+        let head = "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\nContent-Type: image/jpeg\r\n\r\nabc";
+        let gone = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let body = futures_util::stream::iter([Ok(head), Err(gone)]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -48,9 +48,20 @@ impl RedisClient {
     ) -> Result<bool> {
         let mut conn = self.get_connection().await?;
         // Atomic INCR + TTL, including repair of legacy keys without a TTL.
-        let current: u64 = redis::cmd("EVAL")
+        let mut command = redis::cmd("EVAL");
+        command
             .arg("local n=redis.call('INCR',KEYS[1]); if redis.call('TTL',KEYS[1]) < 0 then redis.call('EXPIRE',KEYS[1],ARGV[1]); end; return n")
-            .arg(1).arg(key).arg(window_secs).query_async(&mut conn).await?;
+            .arg(1).arg(key).arg(window_secs);
+        // When Redis restarts, the manager only notices on the next command, which
+        // fails. The second attempt waits for the new connection; at worst a
+        // request counts twice.
+        let current: u64 = match command.query_async(&mut conn).await {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(%error, "Redis command failed, retrying once");
+                command.query_async(&mut conn).await?
+            }
+        };
         Ok(current <= u64::from(max_requests))
     }
     pub async fn check_ip_rate_limit(&self, ip: &str, max_per_hour: u32) -> Result<bool> {

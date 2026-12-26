@@ -148,6 +148,7 @@ async fn main() -> Result<()> {
             state.clone(),
             mw::rate_limit,
         ))
+        .layer(middleware::from_fn(media_gateway::drain::middleware))
         .layer(middleware::from_fn(media_gateway::request_id::middleware))
         .with_state(state);
 

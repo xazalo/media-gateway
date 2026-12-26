@@ -46,6 +46,13 @@ fn actual_config_from_env() {
     assert_eq!(c.video.max_upload_size, 62914560);
     assert!(!c.bunny_edge_auth_confirmed);
     assert!(c.bunny_cdn_url.is_empty());
+    std::env::set_var("BUNNY_API_KEY", "management-key");
+    let error = Config::from_env().unwrap_err().to_string();
+    assert!(error.contains("BUNNY_CDN_URL"), "{error}");
+    std::env::set_var("BUNNY_CDN_URL", "https://test.b-cdn.net");
+    assert!(Config::from_env().is_ok());
+    std::env::set_var("BUNNY_API_KEY", "");
+    std::env::set_var("BUNNY_CDN_URL", "");
     std::env::set_var("BUNNY_EDGE_AUTH_CONFIRMED", "true");
     assert!(Config::from_env().is_err());
     std::env::set_var("BUNNY_EDGE_AUTH_CONFIRMED", "false");

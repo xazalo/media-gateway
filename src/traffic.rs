@@ -1,5 +1,6 @@
 use crate::{config::TrafficLimits, db::Database, redis::today_utc};
 use anyhow::Result;
+use axum::http::StatusCode;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,8 +8,21 @@ pub enum LimitAction {
     Allow,
     Warning,
     Throttle,
+    /// This user or visitor spent their own daily quota; others can go on.
+    BlockUser,
     BlockNew,
     BlockAll,
+}
+
+impl LimitAction {
+    /// Status that refuses the download, or `None` if it may proceed.
+    pub fn refusal(self) -> Option<StatusCode> {
+        match self {
+            Self::Allow | Self::Warning | Self::Throttle => None,
+            Self::BlockUser => Some(StatusCode::TOO_MANY_REQUESTS),
+            Self::BlockNew | Self::BlockAll => Some(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
 }
 
 /// Avoid floating point rounding and integer overflow at threshold boundaries.
@@ -90,6 +104,19 @@ pub struct TrafficLimitsInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_personal_quota_is_the_clients_fault() {
+        for (action, expected) in [
+            (LimitAction::Allow, None),
+            (LimitAction::Warning, None),
+            (LimitAction::Throttle, None),
+            (LimitAction::BlockUser, Some(StatusCode::TOO_MANY_REQUESTS)),
+            (LimitAction::BlockNew, Some(StatusCode::SERVICE_UNAVAILABLE)),
+            (LimitAction::BlockAll, Some(StatusCode::SERVICE_UNAVAILABLE)),
+        ] {
+            assert_eq!(action.refusal(), expected);
+        }
+    }
     #[test]
     fn thresholds() {
         for (used, expected) in [

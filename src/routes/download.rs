@@ -166,8 +166,8 @@ pub(crate) async fn serve(
             tracing::error!(error=%e,"Traffic reservation failed");
             StatusCode::SERVICE_UNAVAILABLE
         })?;
-    if matches!(action, LimitAction::BlockAll | LimitAction::BlockNew) {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    if let Some(status) = action.refusal() {
+        return Err(status);
     }
     if action == LimitAction::Warning {
         tracing::warn!("Traffic warning threshold reached");

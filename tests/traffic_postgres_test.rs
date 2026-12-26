@@ -47,7 +47,7 @@ async fn concurrent_reservations_cannot_overspend_and_reset_is_consistent() {
     let (one, other) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     let visit = |id, bytes| tracker.reserve_visitor(id, bytes);
     assert_eq!(visit(one, 20).await.unwrap(), LimitAction::Allow);
-    assert_eq!(visit(one, 1).await.unwrap(), LimitAction::BlockNew);
+    assert_eq!(visit(one, 1).await.unwrap(), LimitAction::BlockUser);
     assert_eq!(visit(other, 20).await.unwrap(), LimitAction::Allow);
     assert_eq!(
         tracker.reserve(Some(one), 20).await.unwrap(),

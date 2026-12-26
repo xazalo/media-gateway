@@ -32,16 +32,22 @@ impl Database {
     pub async fn run_migrations(&self) -> Result<()> {
         // `raw_sql` runs the file over the *simple* protocol, which accepts the
         // multiple statements in the SQL files (`sqlx::query` would fail with
-        // "cannot insert multiple commands into a prepared statement"). Both
+        // "cannot insert multiple commands into a prepared statement"). The
         // files are idempotent (IF NOT EXISTS / ON CONFLICT), so re-running them
-        // on every boot is safe.
+        // on every boot is safe. IF NOT EXISTS alone is not safe when two
+        // processes boot at once on a new database, hence the lock.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(734927402)")
+            .execute(&mut *tx)
+            .await?;
         for migration_sql in [
             include_str!("../sql/001_traffic_tracking.sql"),
             include_str!("../sql/002_upload_binding.sql"),
             include_str!("../sql/003_upload_reconciliation.sql"),
         ] {
-            sqlx::raw_sql(migration_sql).execute(&self.pool).await?;
+            sqlx::raw_sql(migration_sql).execute(&mut *tx).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -153,7 +159,7 @@ impl Database {
                 || get(&rows, "bytes") >= limits.max_user_daily_bytes
                 || get(&rows, "downloads") >= limits.max_user_daily_downloads
             {
-                return Ok(LimitAction::BlockNew);
+                return Ok(LimitAction::BlockUser);
             }
             sqlx::query("INSERT INTO traffic_user_daily(date,user_id,metric_type,count) VALUES ($1,$2,'bytes',$3),($1,$2,'downloads',1) ON CONFLICT(date,user_id,metric_type) DO UPDATE SET count=traffic_user_daily.count+EXCLUDED.count,updated_at=NOW()")
                 .bind(PgDate::from(date)).bind(uid).bind(i64::try_from(bytes)?).execute(&mut *tx).await?;

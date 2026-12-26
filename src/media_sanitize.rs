@@ -53,13 +53,11 @@ pub fn strip_image_metadata(mime: &str, data: &[u8]) -> Option<Bytes> {
     Some(Bytes::from(clean))
 }
 
-/// Lee `Orientation` (0x0112) del IFD0 de un payload `Exif\0\0`.
+/// Lee `Orientation` (0x0112) del IFD0 de un EXIF, con o sin prefijo `Exif\0\0`
+/// (JPEG lo lleva; PNG y WebP guardan el TIFF directamente).
 /// Devuelve 1 (normal) cuando no hay EXIF, está corrupto o el valor no es 1..8.
 fn read_orientation(payload: &[u8]) -> u16 {
-    if payload.len() < 14 || !payload.starts_with(b"Exif\0\0") {
-        return 1;
-    }
-    let tiff = &payload[6..];
+    let tiff = payload.strip_prefix(b"Exif\0\0").unwrap_or(payload);
     let le = tiff.starts_with(b"II");
     let be = tiff.starts_with(b"MM");
     if !le && !be {
@@ -253,6 +251,7 @@ fn strip_png(data: &[u8]) -> Option<Vec<u8>> {
     let mut saw_idat = false;
     let mut saw_ihdr = false;
     let mut idat_closed = false;
+    let mut orientation = 1;
     while index < data.len() {
         let length = u32::from_be_bytes(data.get(index..index + 4)?.try_into().ok()?) as usize;
         let kind = data.get(index + 4..index + 8)?;
@@ -304,7 +303,21 @@ fn strip_png(data: &[u8]) -> Option<Vec<u8>> {
                     return None;
                 }
                 out.extend_from_slice(data.get(index..end)?);
+                if orientation != 1 {
+                    // Justo tras IHDR (firma 8 + chunk 25), solo la orientación.
+                    let mut chunk = b"eXIf".to_vec();
+                    chunk.extend_from_slice(&orientation_app1(orientation)[10..]);
+                    let crc = crc32fast::hash(&chunk);
+                    let length = (chunk.len() - 4) as u32;
+                    let bytes = length.to_be_bytes().into_iter().chain(chunk);
+                    out.splice(33..33, bytes.chain(crc.to_be_bytes()));
+                }
                 return Some(out); // discard trailing bytes
+            }
+            b"eXIf" => {
+                orientation = read_orientation(payload);
+                index = end;
+                continue;
             }
             // Preserve image-critical, colour and APNG animation chunks.
             b"PLTE" | b"tRNS" | b"gAMA" | b"cHRM" | b"sRGB" | b"iCCP" | b"sBIT" | b"bKGD"
@@ -387,13 +400,7 @@ fn strip_webp(data: &[u8]) -> Option<Vec<u8>> {
                 vp8x = Some(out.len() + 8);
             }
             b"EXIF" => {
-                if payload.starts_with(b"Exif\0\0") {
-                    orientation = read_orientation(payload);
-                } else {
-                    let mut exif = b"Exif\0\0".to_vec();
-                    exif.extend_from_slice(payload);
-                    orientation = read_orientation(&exif);
-                }
+                orientation = read_orientation(payload);
                 index = end;
                 continue;
             }
@@ -709,6 +716,33 @@ mod tests {
         assert!(clean.windows(4).any(|w| w == b"IHDR"));
         assert!(clean.windows(4).any(|w| w == b"IDAT"));
         assert!(clean.ends_with(b"IEND\xAE\x42\x60\x82"));
+    }
+
+    #[test]
+    fn png_keeps_only_the_orientation_of_its_exif() {
+        let app1 = exif_app1_with_gps(6);
+        let mut data = PNG_SIG.to_vec();
+        for (kind, payload) in [
+            (b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0][..]),
+            (b"IDAT", &[1, 2, 3, 4][..]),
+            (b"eXIf", &app1[10..]), // también es válido después de IDAT
+            (b"IEND", &[][..]),
+        ] {
+            let mut chunk = kind.to_vec();
+            chunk.extend_from_slice(payload);
+            data.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            data.extend_from_slice(&chunk);
+            data.extend_from_slice(&crc32fast::hash(&chunk).to_be_bytes());
+        }
+        let clean = strip_image_metadata("image/png", &data).expect("valid png");
+        assert_eq!(&clean[37..41], b"eXIf");
+        let length = u32::from_be_bytes(clean[33..37].try_into().unwrap()) as usize;
+        assert_eq!(read_orientation(&clean[41..41 + length]), 6);
+        assert!(!clean
+            .windows(12)
+            .any(|w| w == [40, 1, 0, 0, 24, 1, 0, 0, 5, 1, 0, 0]));
+        // Idempotente, y de paso comprueba el CRC del chunk nuevo.
+        assert_eq!(strip_image_metadata("image/png", &clean).unwrap(), clean);
     }
 
     #[test]

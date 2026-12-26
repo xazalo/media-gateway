@@ -245,6 +245,11 @@ impl Config {
                 anyhow::bail!("BUNNY_CDN_URL must be an HTTPS base URL without credentials, query or fragment");
             }
         }
+        // DELETE purges whenever there is a management key; without the URL the
+        // purge can never succeed and the backend would retry it forever.
+        if bunny_api_key.is_some() && bunny_cdn_url.is_empty() {
+            anyhow::bail!("BUNNY_API_KEY requires BUNNY_CDN_URL");
+        }
         if bunny_edge_auth_confirmed
             && (bunny_cdn_url.is_empty()
                 || bunny_origin_key.as_deref().is_none_or(|v| v.len() < 32)

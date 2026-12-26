@@ -1,4 +1,5 @@
 use crate::{
+    slots::PerUserSlots,
     traffic::{LimitAction, TrafficTracker},
     AppState,
 };
@@ -9,11 +10,24 @@ use axum::{
     response::Response,
     Json,
 };
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use serde::Serialize;
-use std::time::Duration;
+use std::{
+    io::{Error, ErrorKind},
+    time::Duration,
+};
+use tracing::Instrument;
 use uuid::Uuid;
 
 static DOWNLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
+/// Holgado: una página pide muchas fotos a la vez, y los visitantes de una misma
+/// red comparten identificador.
+static USER_DOWNLOADS: PerUserSlots = PerUserSlots::new(32);
+const USER_SLOT_WAIT: Duration = Duration::from_secs(5);
+/// Lo que puede pasar un cliente sin leer nada (un vídeo en pausa) antes de
+/// perder la plaza. El navegador pide el resto con `Range` al continuar.
+const CLIENT_STALL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Serialize)]
 pub struct MediaInfoResponse {
@@ -104,6 +118,15 @@ pub(crate) async fn serve(
             _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
         }
     }
+    let user_permit = match user.or(visitor) {
+        Some(id) => Some(
+            USER_DOWNLOADS
+                .acquire(id, USER_SLOT_WAIT)
+                .await
+                .ok_or(StatusCode::TOO_MANY_REQUESTS)?,
+        ),
+        None => None,
+    };
     let permit = DOWNLOAD_SLOTS
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -194,45 +217,93 @@ pub(crate) async fn serve(
         return Err(StatusCode::BAD_GATEWAY);
     }
     let throttled = action == LimitAction::Throttle;
-    // Holding the permit in the stream releases it on completion, failure or disconnect.
-    let stream = futures_util::stream::try_unfold(
-        (object.body, permit, length),
-        move |(mut body, permit, remaining)| async move {
-            let next = tokio::time::timeout(Duration::from_secs(30), body.next())
-                .await
-                .map_err(|_| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 stream timeout")
-                })?;
-            match next {
-                Some(Ok(chunk)) => {
-                    let left = remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "S3 response exceeded reserved length",
-                        )
-                    })?;
-                    if throttled {
-                        tokio::time::sleep(Duration::from_secs_f64(
-                            chunk.len() as f64 / (2.0 * 1024.0 * 1024.0),
-                        ))
-                        .await;
-                    }
-                    Ok(Some((chunk, (body, permit, left))))
-                }
-                Some(Err(e)) => Err(std::io::Error::other(e.to_string())),
-                None if remaining == 0 => Ok(None),
-                None => Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "S3 response truncated",
-                )),
-            }
-        },
-    );
+    let source = futures_util::stream::unfold(object.body, |mut body| async {
+        let chunk = body.next().await?;
+        Some((chunk.map_err(std::io::Error::other), body))
+    });
+    let stream = deliver(source, (permit, user_permit), length, throttled);
     response
         .header(header::CONTENT_LENGTH, length)
         .header("X-Traffic-Action", format!("{action:?}"))
         .body(Body::from_stream(stream))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Passes `source` to the client and holds `permits` until it ends, fails, or the
+/// client leaves or stops reading. A task does it because the server does not
+/// poll the body of a stalled client, so no timeout in the body would ever fire.
+fn deliver<P: Send + 'static>(
+    source: impl Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    permits: P,
+    length: u64,
+    throttled: bool,
+) -> impl Stream<Item = std::io::Result<Bytes>> + Send {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let task = async move {
+        let _permits = permits;
+        let mut source = std::pin::pin!(source);
+        let pump = async {
+            let mut remaining = length;
+            loop {
+                let item = match tokio::time::timeout(Duration::from_secs(30), source.next()).await
+                {
+                    Err(_) => Err(Error::new(ErrorKind::TimedOut, "S3 stream timeout")),
+                    Ok(None) if remaining == 0 => return,
+                    Ok(None) => Err(Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "S3 response truncated",
+                    )),
+                    Ok(Some(Err(error))) => Err(error),
+                    Ok(Some(Ok(chunk))) => match remaining.checked_sub(chunk.len() as u64) {
+                        Some(left) => {
+                            remaining = left;
+                            Ok(chunk)
+                        }
+                        None => Err(Error::new(
+                            ErrorKind::InvalidData,
+                            "S3 response exceeded reserved length",
+                        )),
+                    },
+                };
+                if let (true, Ok(chunk)) = (throttled, &item) {
+                    tokio::time::sleep(Duration::from_secs_f64(
+                        chunk.len() as f64 / (2.0 * 1024.0 * 1024.0),
+                    ))
+                    .await;
+                }
+                let failed = item.is_err();
+                match tokio::time::timeout(CLIENT_STALL, tx.send(item)).await {
+                    Ok(Ok(())) if !failed => {}
+                    Ok(_) => return,
+                    Err(_) => {
+                        tracing::info!("download dropped: the client stopped reading");
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            () = pump => {}
+            () = tx.closed() => {}
+        }
+    };
+    tokio::spawn(task.in_current_span());
+
+    // A stream cut short must end in an error, never as a complete body.
+    futures_util::stream::unfold((rx, length), |(mut rx, left)| async move {
+        match rx.recv().await {
+            Some(Ok(chunk)) => {
+                let left = left.saturating_sub(chunk.len() as u64);
+                Some((Ok(chunk), (rx, left)))
+            }
+            Some(Err(error)) => Some((Err(error), (rx, 0))),
+            None if left > 0 => Some((
+                Err(Error::new(ErrorKind::TimedOut, "client stopped reading")),
+                (rx, 0),
+            )),
+            None => None,
+        }
+    })
 }
 
 pub async fn handle_media_info(
@@ -261,6 +332,50 @@ pub async fn handle_media_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// Diez trozos de 10 bytes, una plaza ocupada y la respuesta.
+    fn delivery(length: u64) -> (Arc<()>, impl Stream<Item = std::io::Result<Bytes>>) {
+        let slot = Arc::new(());
+        let source = futures_util::stream::iter((0..10).map(|_| Ok(Bytes::from_static(&[7; 10]))));
+        let stream = deliver(source, slot.clone(), length, false);
+        (slot, stream)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_loses_its_slot() {
+        let (slot, stream) = delivery(100);
+        let mut stream = std::pin::pin!(stream);
+        assert!(stream.next().await.unwrap().is_ok());
+        tokio::time::sleep(CLIENT_STALL - Duration::from_secs(1)).await;
+        assert_eq!(Arc::strong_count(&slot), 2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(Arc::strong_count(&slot), 1);
+        // Lo que faltaba se da por cortado, no por completo.
+        let rest: Vec<_> = stream.collect().await;
+        assert!(rest.last().unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deliveries_end_complete_cut_or_abandoned() {
+        let (slot, stream) = delivery(100);
+        let all: Vec<_> = stream.collect().await;
+        assert_eq!(
+            all.into_iter().map(|c| c.unwrap().len()).sum::<usize>(),
+            100
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(Arc::strong_count(&slot), 1);
+        for wrong_length in [99, 101] {
+            let all: Vec<_> = delivery(wrong_length).1.collect().await;
+            assert_eq!(all.iter().filter(|c| c.is_err()).count(), 1);
+        }
+        let (slot, stream) = delivery(100);
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(Arc::strong_count(&slot), 1);
+    }
+
     #[test]
     fn byte_ranges() {
         for (r, expected) in [

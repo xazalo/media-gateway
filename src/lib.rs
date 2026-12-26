@@ -7,6 +7,7 @@ pub mod reconciliation;
 pub mod redis;
 pub mod request_id;
 pub mod routes;
+pub mod slots;
 pub mod storage;
 pub mod traffic;
 

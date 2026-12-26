@@ -59,6 +59,10 @@ fn actual_config_from_env() {
     std::env::set_var("VIDEO_MAX_UPLOAD_SIZE", "999999999");
     assert!(Config::from_env().is_err());
     std::env::set_var("VIDEO_MAX_UPLOAD_SIZE", "62914560");
+    std::env::remove_var("TRAFFIC_MAX_DAILY_BYTES");
+    let error = Config::from_env().unwrap_err().to_string();
+    assert!(error.contains("TRAFFIC_MAX_DAILY_BYTES"), "{error}");
+    std::env::set_var("TRAFFIC_MAX_DAILY_BYTES", "100");
     std::env::set_var("MEDIA_GATEWAY_API_KEY", "");
     assert!(Config::from_env().is_err());
 }

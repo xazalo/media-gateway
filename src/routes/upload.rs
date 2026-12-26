@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthUser;
 use crate::media_sanitize;
+use crate::slots::PerUserSlots;
 use crate::AppState;
 
 pub const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
@@ -19,6 +20,13 @@ static UPLOAD_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 /// Lo que espera una subida a que se libere una plaza antes del 503. Mientras,
 /// su cuerpo no se lee, así que no ocupa memoria.
 const UPLOAD_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// La web sube las fotos de 3 en 3; las demás del mismo usuario esperan.
+static USER_UPLOADS: PerUserSlots = PerUserSlots::new(3);
+/// Una subida casi parada ocupa la plaza de otro: pasado el margen inicial, su
+/// media no puede bajar de esta velocidad.
+const MIN_UPLOAD_BYTES_PER_SEC: f64 = 32.0 * 1024.0;
+const SLOW_UPLOAD_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub fn body_limit(video_max: u64) -> usize {
     (video_max.max(MAX_IMAGE_BYTES) + 1024 * 1024) as usize
@@ -64,7 +72,13 @@ pub async fn handle_upload(
     auth_user: AuthUser,
     multipart: Multipart,
 ) -> Result<Json<UploadResponse>, StatusCode> {
-    let _permit = wait_for_slot(&UPLOAD_SLOTS, UPLOAD_QUEUE_WAIT).await?;
+    let queued = tokio::time::Instant::now();
+    let _user_permit = USER_UPLOADS
+        .acquire(auth_user.id, UPLOAD_QUEUE_WAIT)
+        .await
+        .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
+    let wait = UPLOAD_QUEUE_WAIT.saturating_sub(queued.elapsed());
+    let _permit = wait_for_slot(&UPLOAD_SLOTS, wait).await?;
     let (data, content_type, filename, is_image, max_size) =
         read_upload(multipart, state.config.video.max_upload_size).await?;
 
@@ -158,8 +172,15 @@ async fn read_upload(
     mut multipart: Multipart,
     video_max: u64,
 ) -> Result<(bytes::Bytes, String, String, bool, u64), StatusCode> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
-    let mut field = tokio::time::timeout_at(deadline, multipart.next_field())
+    let started = tokio::time::Instant::now();
+    // Hasta cuándo se espera lo siguiente, según lo ya recibido.
+    let deadline = |received: usize| {
+        let earned = std::time::Duration::from_secs_f64(received as f64 / MIN_UPLOAD_BYTES_PER_SEC);
+        (started + std::time::Duration::from_secs(180))
+            .min(started + SLOW_UPLOAD_GRACE + earned)
+            .min(tokio::time::Instant::now() + std::time::Duration::from_secs(30))
+    };
+    let mut field = tokio::time::timeout_at(deadline(0), multipart.next_field())
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|e| e.into_response().status())?
@@ -188,13 +209,10 @@ async fn read_upload(
 
     let max_size = if is_video { video_max } else { MAX_IMAGE_BYTES };
     let mut data = bytes::BytesMut::new();
-    while let Some(chunk) = tokio::time::timeout_at(
-        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(30)),
-        field.chunk(),
-    )
-    .await
-    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-    .map_err(|e| e.into_response().status())?
+    while let Some(chunk) = tokio::time::timeout_at(deadline(data.len()), field.chunk())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|e| e.into_response().status())?
     {
         if (data.len() as u64).saturating_add(chunk.len() as u64) > max_size {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -202,7 +220,7 @@ async fn read_upload(
         data.extend_from_slice(&chunk);
     }
     drop(field);
-    if tokio::time::timeout_at(deadline, multipart.next_field())
+    if tokio::time::timeout_at(deadline(data.len()), multipart.next_field())
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|e| e.into_response().status())?
@@ -262,6 +280,36 @@ mod tests {
             drop(busy);
         });
         assert!(queued.is_ok());
+    }
+
+    /// Sube `total` bytes en trozos de `chunk`, uno por segundo.
+    async fn send_slowly(chunk: usize, total: usize) -> StatusCode {
+        let app = Router::new().route("/", post(receive));
+        let head = b"--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a\"\r\nContent-Type: image/jpeg\r\n\r\n";
+        let mut parts = vec![head.to_vec()];
+        parts.extend((0..total / chunk).map(|_| vec![b'a'; chunk]));
+        parts.push(b"\r\n--x--\r\n".to_vec());
+        let body = futures_util::stream::unfold(parts.into_iter(), |mut parts| async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let part = parts.next()?;
+            Some((Ok::<_, std::io::Error>(part), parts))
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "multipart/form-data; boundary=x")
+            .body(Body::from_stream(body))
+            .unwrap();
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_almost_stopped_upload_gives_its_slot_back() {
+        let started = tokio::time::Instant::now();
+        assert_eq!(send_slowly(100, 10_000).await, StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed().as_secs() <= 21);
+        // Lenta pero viva: 40 KiB/s durante 45 s.
+        assert_eq!(send_slowly(40 * 1024, 45 * 40 * 1024).await, StatusCode::OK);
     }
 
     #[tokio::test]

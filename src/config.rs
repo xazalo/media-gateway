@@ -214,6 +214,15 @@ impl Config {
             }
         };
 
+        // Antes que las demás comprobaciones: lo que falta vale 0 y daría un error
+        // que no dice qué variable es.
+        if !errors.is_empty() {
+            eprintln!("\n❌ Configuration validation failed:");
+            for err in &errors {
+                eprintln!("  • {err}");
+            }
+            anyhow::bail!("Configuration validation failed: {}", errors.join("; "));
+        }
         if jwt_secret.trim().len() < 32 || media_gateway_api_key.trim().len() < 32 {
             anyhow::bail!(
                 "JWT_SECRET and MEDIA_GATEWAY_API_KEY must each contain at least 32 bytes"
@@ -281,13 +290,6 @@ impl Config {
         }
         if video_enabled {
             anyhow::bail!("VIDEO_PROCESSING_ENABLED=true is not implemented; set false");
-        }
-        if !errors.is_empty() {
-            eprintln!("\n❌ Configuration validation failed:");
-            for err in &errors {
-                eprintln!("  • {err}");
-            }
-            anyhow::bail!("Configuration validation failed. See errors above.");
         }
 
         Ok(Self {
